@@ -73,6 +73,7 @@ def sample_latent(
     c: torch.Tensor,
     M: float,
     save_path: str | Path,
+    min_score: float = 0.0,
     batch_size: int = 1024,
     max_steps=10000,
     eval_mode=False,
@@ -103,7 +104,7 @@ def sample_latent(
 
             remaining_conditions = remaining_conditions[ num_new_conditions :]
         
-            sample_dict = sampler.sample(conditions, Z=M, eval_mode=eval_mode)
+            sample_dict = sampler.sample(conditions, Z=M, min_score=min_score, eval_mode=eval_mode)
             survive_prob = sample_dict["survival_prob"].reshape(-1)
             accepted = sample_dict["mask"].reshape(-1)
 
@@ -133,6 +134,7 @@ def sample_and_decode(
     c: torch.Tensor,
     M: float,
     save_path: str | Path,
+    min_score: float = 0.0,
     max_steps=10000,
     batch_size: int = 1024,
     eval_mode=False,
@@ -160,7 +162,7 @@ def sample_and_decode(
 
             batch_condition.to(device)
             
-            sample_dict = sampler.sample_and_decode(batch_condition, Z=M, eval_mode=eval_mode)
+            sample_dict = sampler.sample_and_decode(batch_condition, Z=M, min_score=min_score, eval_mode=eval_mode)
 
             survive_prob = sample_dict["survival_prob"].reshape(-1)
             accepted = sample_dict["mask"].reshape(-1)
@@ -227,6 +229,8 @@ def main():
     p.add_argument("--M", type=float, required=True,
                    help="User-supplied rejection ceiling; must upper-bound "
                         "sup_{w} exp(logit(w, c)) for exact sampling.")
+    p.add_argument("--min-score", type=float, default=0.0,
+                   help="Minimum score for a proposal to be accepted; default 0.0.")
     p.add_argument("--max-steps", type=int, default=100000,
                    help="Proposal-round budget (default 10000).")
     p.add_argument("--out", required=True,
@@ -264,6 +268,7 @@ def main():
         "batch_size": args.batch_size,
         "max_steps": args.max_steps,
         "M": args.M,
+        "min_score": args.min_score,
         "generation": {},
     }
 
@@ -288,6 +293,7 @@ def main():
             sampler,
             conditions,
             M=args.M,
+            min_score=args.min_score,
             save_path=args.out,
             max_steps=args.max_steps,
             eval_mode=args.eval_mode,

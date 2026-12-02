@@ -16,7 +16,8 @@ def _make_showers(n=4):
 
 
 def test_registry_names_present():
-    for name in ["e_tot_frac", "layer_energy_frac", "active_fraction",
+    for name in ["incident_energy", "e_tot_frac", "layer_energy_frac",
+                 "active_fraction",
                  "cell_energy", "center_of_energy_x", "center_of_energy_y",
                  "width_x", "width_y", "layer_energy_corr"]:
         assert name in obs.OBSERVABLES
@@ -48,6 +49,23 @@ def test_layer_energy_corr_shape():
     corr = obs.layer_energy_corr(s, N_LAYERS, CPL)
     assert corr.shape == (N_LAYERS, N_LAYERS)
     assert np.allclose(np.diag(corr), 1.0, atol=1e-6)
+
+
+def test_event_energy_frac():
+    s = _make_showers(n=2)
+    e = np.array([1.0, 2.0])
+    frac = obs.event_energy_frac(s, e, N_LAYERS, CPL)
+    assert np.allclose(frac, s.sum(axis=1) / e)
+
+
+def test_layer_energy_frac_corr_scale_invariance():
+    s = _make_showers(n=4)
+    e = np.array([1e3, 2e3, 5e3, 1e4])
+    c0 = obs.layer_energy_frac_corr(s, e, N_LAYERS, CPL)
+    scale = np.array([1.0, 2.0, 3.0, 4.0])
+    c1 = obs.layer_energy_frac_corr(s * scale[:, None], e * scale, N_LAYERS, CPL)
+    assert np.allclose(c0, c1)
+    assert np.allclose(np.diag(c0), 1.0, atol=1e-6)
 
 
 _REF = ("/pscratch/sd/p/pmtuan/lemurs/FCCeeALLEGRO/validation/"
