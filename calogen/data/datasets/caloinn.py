@@ -170,8 +170,8 @@ class ContrastiveRawShowerDataset(Dataset):
         return min(len(self.truth_indices), len(self.gen_indices))
 
     def __getitems__(self, indices):
-        idx = np.asarray(indices, dtype=np.int64)
-        x, c, y = self._get_numpy_batch(idx)
+        indices = [np.asarray(idx, dtype=np.int64) for idx in indices]
+        x, c, y = self._get_numpy_batch(indices)
         return [
             (
                 torch.from_numpy(x[i]).to(dtype), 
@@ -182,15 +182,17 @@ class ContrastiveRawShowerDataset(Dataset):
         ]
 
     def _get_numpy_batch(
-        self, local_indices: np.ndarray
+        self, local_indices: list[np.ndarray]
     ) -> Tuple[np.ndarray | torch.Tensor, np.ndarray | torch.Tensor, np.ndarray | torch.Tensor]:
         """Load raw data, preprocess, add noise — all vectorised."""
 
         if isinstance(self.truth_source, HDF5Source):
-            _local_indices = local_indices[local_indices < len(self.truth_indices)]
+            _local_indices = local_indices[0]
+            _local_indices = _local_indices[_local_indices < len(self.truth_indices)]
             truth_source_indices = self.truth_indices[_local_indices]
         if isinstance(self.gen_source, HDF5Source):
-            _local_indices = local_indices[local_indices < len(self.gen_indices)]
+            _local_indices = local_indices[1]
+            _local_indices = _local_indices[_local_indices < len(self.gen_indices)]
             gen_source_indices = self.gen_indices[_local_indices]
         
         truth_showers, truth_energies = self.truth_source.read_rows(truth_source_indices)

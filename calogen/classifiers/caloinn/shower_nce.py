@@ -86,7 +86,7 @@ class InternalShowerNCE(NoiseContrastiveDensityRatioEstimator, GeneratorMixin):
 
         self.save_hyperparameters(ignore=["generator", "net", "convert_func", "metrics", "_val_y_hat", "_val_y", "_test_y_hat", "_test_y", "_val_z"])
 
-    def get_input_from_batch(self, batch):
+    def get_input_from_batch(self, batch, return_samples: bool = False):
 
         x_truth, c = batch
         x_gen = self.generate(c).squeeze(1)
@@ -100,6 +100,8 @@ class InternalShowerNCE(NoiseContrastiveDensityRatioEstimator, GeneratorMixin):
 
         X_input = torch.concat(self.convert_func(X, c), dim=1)
 
+        if return_samples:
+            return X_input, y, None, {"samples": X, "c": c, "space": "internal"}
         return X_input, y, None
 
     def estimate_density_ratio(self, x, c):
@@ -128,7 +130,7 @@ class HLFShowerNCE(InternalShowerNCE):
     Train a binary classifier to distinguish between truth and gen samples in the high-level feature space.
     """
 
-    def get_input_from_batch(self, batch):
+    def get_input_from_batch(self, batch, return_samples: bool = False):
     
         x_truth, c = batch
 
@@ -145,6 +147,8 @@ class HLFShowerNCE(InternalShowerNCE):
 
         X_input = torch.concat([hlf, c], dim=1)
 
+        if return_samples:
+            return X_input, y, None, {"samples": X, "c": c, "space": "internal"}
         return X_input, y, None
 
     def estimate_density_ratio(self, x, c):
@@ -218,7 +222,7 @@ class LemursPhysicalShowerNCE(NoiseContrastiveDensityRatioEstimator, GeneratorMi
 
         self.strict_loading = False
 
-    def get_input_from_batch(self, batch):
+    def get_input_from_batch(self, batch, return_samples: bool = False):
         # Assume unprocessed showers and conditions
         # both showers and system in MeV
 
@@ -241,6 +245,8 @@ class LemursPhysicalShowerNCE(NoiseContrastiveDensityRatioEstimator, GeneratorMi
 
         X_input = self.convert_func(X, c)
 
+        if return_samples:
+            return X_input, y, None, {"samples": X, "c": c, "space": "physical_mev"}
         return X_input, y, None
 
     def estimate_density_ratio(self, x, c):

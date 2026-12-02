@@ -24,13 +24,14 @@ class BaseDataModule(LightningDataModule):
         self.predict_batch_size = predict_batch_size
         self.predict_multiplier = predict_multiplier
 
-    def _dl_kwargs(self, shuffle: bool = False, batch_size: int | None = None) -> dict:
+    def _dl_kwargs(self, shuffle: bool = False, batch_size: int | None = None, **kwargs) -> dict:
         batch_size = batch_size or self.batch_size
         kwargs = dict(
             batch_size=batch_size,
             shuffle=shuffle,
             num_workers=self.num_workers,
             pin_memory=True,
+            **kwargs
         )
         if self.num_workers > 0:
             kwargs["persistent_workers"] = True

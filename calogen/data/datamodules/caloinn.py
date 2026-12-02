@@ -1,4 +1,7 @@
 import numpy as np
+import torch
+from torch.utils.data import DataLoader
+from torchmetrics.utilities import rank_zero_info
 
 from calogen.core.xml_handler import XMLHandler
 from calogen.data.data_util import TruthFormat
@@ -258,6 +261,48 @@ class RawShowerDataModule(BaseDataModule, MemmapMixin):
             indices=val_valid
         )
 
+class MultiSourceSampler(torch.utils.data.BatchSampler):
+    """A batch sampler that yields batches of tuples of indices from two datasets.
+
+    This sampler is useful for contrastive learning, where each batch consists
+    of pairs of samples from two different datasets (e.g., generated and truth
+    showers). The two datasets are assumed to have the same length.
+    """
+
+    def __init__(self, indices: list[np.ndarray | torch.Tensor] , batch_size: int, shuffle: bool = True):
+        dataset_lengths = [len(ds) for ds in indices]
+        smallest_length = min(dataset_lengths)
+        dataset_ratios = [length / smallest_length for length in dataset_lengths]
+        self._smallest_length = smallest_length
+        self._dataset_ratios = dataset_ratios
+        self._dataset_lengths = dataset_lengths
+        self._n_batches = smallest_length // batch_size
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+
+
+    def __iter__(self):
+        indices = [np.arange(lengths) for lengths in self._dataset_lengths]
+
+        if self.shuffle:
+            for idx in indices:
+                np.random.shuffle(idx)
+
+        for batch in range(0, self._n_batches):
+            idx_slices = [
+                ( int(batch * self.batch_size * ratio), int((batch + 1) * self.batch_size * ratio) ) for ratio in self._dataset_ratios
+            ]
+            # idx_slices = [ (np.clip(start, 0, length - 1), np.clip(end, 0, length - 1)) for (start, end), length in zip(idx_slices, self._dataset_lengths)]
+            out_indices = [
+                idx[start : end] for idx, (start, end) in zip(indices, idx_slices)
+            ]
+            out_indices = [np.clip(idx, 0, length - 1) for idx, length in zip(out_indices, self._dataset_lengths)]
+            yield out_indices
+
+
+    def __len__(self):
+        return self._smallest_length // self.batch_size
+
 class ContrastiveRawShowerDataModule(BaseDataModule, MemmapMixin):
 
     def __init__(
@@ -274,6 +319,7 @@ class ContrastiveRawShowerDataModule(BaseDataModule, MemmapMixin):
         predict_multiplier: int = 1,
         **kwargs,
     ):
+        print(predict_batch_size)
         super().__init__(
             batch_size=batch_size,
             predict_batch_size=predict_batch_size,
@@ -332,13 +378,25 @@ class ContrastiveRawShowerDataModule(BaseDataModule, MemmapMixin):
             truth_indices=np.sort(truth_train_valid[:n_truth_train]), 
             gen_indices=np.sort(gen_train_valid[:n_gen_train]),
         )
+        self._train_sampler = MultiSourceSampler(
+            indices=[self._train_dataset.truth_indices, self._train_dataset.gen_indices],
+            batch_size=self.batch_size,
+            shuffle=self.shuffle
+        )
+        rank_zero_info(f"Train dataset: {len(self._train_dataset.truth_indices)} truth samples, {len(self._train_dataset.gen_indices)} generated samples, {len(self._train_sampler)} batches of size {self.batch_size}.")
+        
         self._val_dataset = ContrastiveRawShowerDataset(
             truth_source=truth_source,
             gen_source=gen_source,
             truth_indices=np.sort(truth_train_valid[n_truth_train:]),
             gen_indices=np.sort(gen_train_valid[n_gen_train:]),
         )
-    
+        self._val_sampler = MultiSourceSampler(
+            indices=[self._val_dataset.truth_indices, self._val_dataset.gen_indices],
+            batch_size=self.batch_size,
+            shuffle=False
+        )
+        rank_zero_info(f"Validation dataset: {len(self._val_dataset.truth_indices)} truth samples, {len(self._val_dataset.gen_indices)} generated samples, {len(self._val_sampler)} batches of size {self.batch_size}.")
         # build test set
         print(f"📦 Building test/predict dataset from {self.val_truth_data_path} and {self.val_gen_data_path}...")
         # val_valid = self._compute_filter_indices(self.val_data_path)
@@ -350,3 +408,30 @@ class ContrastiveRawShowerDataModule(BaseDataModule, MemmapMixin):
             truth_indices=np.arange(len(HDF5Source(self.val_truth_data_path)), dtype=np.int64),
             gen_indices=np.arange(len(HDF5Source(self.val_gen_data_path)), dtype=np.int64)
         )
+        self._test_sampler = MultiSourceSampler(
+            indices=[self._test_dataset.truth_indices, self._test_dataset.gen_indices],
+            batch_size=self.predict_batch_size,
+            shuffle=False
+        )
+        rank_zero_info(f"Test dataset: {len(self._test_dataset.truth_indices)} truth samples, {len(self._test_dataset.gen_indices)} generated samples, {len(self._test_sampler)} batches of size {self.predict_batch_size}.")
+
+    def train_dataloader(self):
+
+        return DataLoader(self._train_dataset, batch_sampler=self._train_sampler, num_workers=self.num_workers, pin_memory=True, persistent_workers=self.num_workers > 0)
+
+    def val_dataloader(self):
+        return DataLoader(self._val_dataset, batch_sampler=self._val_sampler, num_workers=self.num_workers, pin_memory=True, persistent_workers=self.num_workers > 0)
+
+    def test_dataloader(self):
+        return DataLoader(
+            self._test_dataset,
+            batch_sampler=self._test_sampler, num_workers=self.num_workers, pin_memory=True, persistent_workers=self.num_workers > 0,
+        )
+
+    def predict_dataloader(self):
+
+        assert self._test_dataset is not None, (
+            "Call setup('predict') before requesting predict_dataloader"
+        )
+        return [self.test_dataloader() for _ in range(self.predict_multiplier)]
+        

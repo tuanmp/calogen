@@ -158,7 +158,14 @@ class Classifier(pl.LightningModule):
         """
         return load_state_dict_from_checkpoint(self.net, checkpoint_path, prefix="net.")
 
-    def get_input_from_batch(self, batch):
+    def get_input_from_batch(self, batch, return_samples: bool = False):
+        """Build ``(X_input, y, z_truth)`` from a dataloader batch.
+
+        Subclasses may accept ``return_samples=True`` to additionally return
+        the raw scored arrays as a 4th element (a dict with ``samples``,
+        ``c`` and ``space``), which lets diagnostics save the exact samples
+        behind each score.  The default 3-tuple is what training uses.
+        """
         raise NotImplementedError("subclasses must implement get_input_from_batch")
 
     def criterion(self, logits, y):
