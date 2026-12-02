@@ -10,8 +10,14 @@ import numpy as np
 
 from calogen.eval.config import EvalConfig
 from calogen.eval.io import load_showers
-from calogen.eval.metrics import MetricRecord, corr_matrix_diff, distribution_metrics
-from calogen.eval.observables import N_LAYERS, OBSERVABLES, make_context
+from calogen.eval.metrics import MetricRecord, distribution_metrics
+from calogen.eval.observables import (
+    N_LAYERS,
+    OBSERVABLES,
+    event_energy_frac,
+    layer_energy_frac_corr,
+    make_context,
+)
 
 
 @dataclass
@@ -55,7 +61,13 @@ def evaluate_lemurs(cfg: EvalConfig) -> EvalResult:
     from matplotlib import pyplot as plt
     from matplotlib.backends.backend_pdf import PdfPages
 
-    from calogen.eval.plots import hist_with_ratio, save_fig, set_style
+    from calogen.eval.plots import (
+        corr_diff_plot,
+        corr_matrix_plot,
+        hist_with_ratio,
+        save_fig,
+        set_style,
+    )
 
     set_style()
     os.makedirs(cfg.out_dir, exist_ok=True)
@@ -101,16 +113,40 @@ def evaluate_lemurs(cfg: EvalConfig) -> EvalResult:
         gen_vals = {g.label: obs.compute(ctx) for g, ctx in zip(gens, ctx_gens)}
 
         if name == "layer_energy_corr":
-            diffs = {}
+            def masked_corr(ctx, tag):
+                frac = event_energy_frac(ctx.showers, ctx.energies)
+                if cfg.outlier_frac_max is None:
+                    keep = np.ones(frac.shape, dtype=bool)
+                    note = "no cut"
+                else:
+                    keep = frac <= cfg.outlier_frac_max
+                    note = f"{int((~keep).sum())} excluded (E_tot/E_inc > {cfg.outlier_frac_max})"
+                print(f"{name}: {tag} {int(keep.sum())}/{len(keep)} events kept, {note}")
+                corr = layer_energy_frac_corr(ctx.showers[keep], ctx.energies[keep])
+                return corr, int((~keep).sum())
+
+            ref_corr, _ = masked_corr(ctx_truth, "GEANT4")
+            emit(corr_matrix_plot(ref_corr, "GEANT4"),
+                 os.path.join(cfg.out_dir, "plots", "layer_energy_corr_truth.png"))
+
+            parts = []
             for g, ctx in zip(gens, ctx_gens):
-                diff = corr_matrix_diff(ref, obs.compute(ctx))
-                diffs[g.label] = round(diff, 4)
-                records.append(MetricRecord(name, -1, "corr_frobenius", diff, g.label))
-            lines.append(f"{name}: frobenius vs truth = {diffs}")
+                gen_corr, n_excl = masked_corr(ctx, g.label)
+                safe = str(g.label).replace(" ", "_").replace("/", "_")
+                emit(corr_matrix_plot(gen_corr, g.label),
+                     os.path.join(cfg.out_dir, "plots", f"layer_energy_corr_{safe}.png"))
+                diff = ref_corr - gen_corr
+                emit(corr_diff_plot(diff, f"GEANT4 − {g.label}", vmax=cfg.corr_diff_vmax),
+                     os.path.join(cfg.out_dir, "plots", f"layer_energy_corr_diff_{safe}.png"))
+                frob = float(np.linalg.norm(diff))
+                records.append(MetricRecord(name, -1, "corr_frobenius", frob, g.label))
+                records.append(MetricRecord(name, -1, "n_outliers", float(n_excl), g.label))
+                parts.append(f"{g.label}: frobenius={frob:.4g}, excluded={n_excl}")
+            lines.append(f"{name}: " + " | ".join(parts))
             continue
 
         bins = _bins_for(obs, ref, list(gen_vals.values()))
-        bins_plot = _bins_for(obs, ref, [], robust=True)
+        bins_plot = _bins_for(obs, ref, [], robust=False)
         for g in gens:
             records += distribution_metrics(ref, gen_vals[g.label], name, bins,
                                             obs.per_layer, N_LAYERS, generator=g.label)

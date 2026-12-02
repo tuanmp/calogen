@@ -6,6 +6,7 @@ from typing import Optional, Tuple
 
 import h5py
 import numpy as np
+
 from calogen.data.data_util import TruthFormat
 from calogen.data.sources import HDF5Source
 
@@ -53,6 +54,7 @@ def load_showers(
 
     if energy_range is not None:
         lo, hi = energy_range
+        print(energies)
         keep = (energies >= lo) & (energies <= hi)
         showers, energies = showers[keep], energies[keep]
 

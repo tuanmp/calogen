@@ -14,12 +14,13 @@ default_single_fig_size = (8, 6)
 
 def set_style() -> None:
     import seaborn as sns
-    sns.set_context("talk")
+    plt.style.use("default") 
+    sns.set_context("talk", font_scale=0.8)
     plt.rcParams.update({
         "font.family": "serif",
         "font.size": 10,
         "axes.titlesize": "medium",
-        "mathtext.default": "rm",
+        # "mathtext.default": "rm",
         "text.usetex": False,
     })
 
@@ -30,7 +31,7 @@ def hist_with_ratio(ref, gens: Dict[str, np.ndarray], bins, xlabel,
     bins = np.asarray(bins, dtype=np.float64)
     fig, (ax, rax) = plt.subplots(
         2, 1, figsize=(5, 4.5), sharex=True,
-        gridspec_kw={"height_ratios": (4, 1), "hspace": 0.1})
+        gridspec_kw={"height_ratios": (4, 1), "hspace": 0.05})
 
     counts_ref, _ = np.histogram(ref, bins=bins)
     total_ref = counts_ref.sum()
@@ -62,11 +63,15 @@ def hist_with_ratio(ref, gens: Dict[str, np.ndarray], bins, xlabel,
     rax.axhline(ratio_ylim[1], color="k", ls="--", lw=0.5)
     rax.set_ylim(*ratio_ylim)
     rax.set_xlabel(xlabel)
-    rax.set_ylabel("Model/Truth")
+    rax.set_ylabel(r"$\frac{\mathrm{Model}}{\mathrm{GEANT4}}$")
     ax.set_ylabel("a.u.")
-    ax.set_xscale(xscale)
-    rax.set_xscale(xscale)
+    ax.set_xscale(xscale)            # shared with rax via sharex=True
+
+    if xscale == "linear":
+        rax.ticklabel_format(axis="x", style="sci", scilimits=(0, 0), useMathText=True)
+
     ax.set_xlim(bins[0], bins[-1])
+    ax.ticklabel_format(axis='y', style='sci', scilimits=(-2,2), useMathText=True)   
     ax.legend(frameon=False, fontsize=10)
     if title:
         ax.set_title(title)
@@ -82,6 +87,43 @@ def save_fig(fig, path: str | Path, close: bool = True) -> None:
     fig.savefig(path, dpi=150, bbox_inches="tight")
     if close:
         plt.close(fig)
+
+
+matrix_fontsize = 11
+
+
+def _corr_matrix_fig(matrix, title, *, vmin, vmax, cbar_label):
+    """Shared renderer so every matrix panel has identical formatting."""
+    matrix = np.asarray(matrix)
+    n = matrix.shape[0]
+    fig, ax = plt.subplots(figsize=(4.6, 4.2), constrained_layout=True)
+    im = ax.imshow(matrix, origin="lower", interpolation="nearest", cmap="viridis",
+                   vmin=vmin, vmax=vmax, extent=(0.5, n + 0.5, 0.5, n + 0.5))
+    ax.set_xlabel("layer", fontsize=matrix_fontsize)
+    ax.set_ylabel("layer", fontsize=matrix_fontsize)
+    ax.set_title(title, fontsize=matrix_fontsize, pad=6)
+    ticks = np.arange(5, n + 1, 5)
+    ax.set_xticks(ticks)
+    ax.set_yticks(ticks)
+    ax.tick_params(labelsize=8)
+    cb = plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    cb.ax.tick_params(labelsize=8)
+    cb.set_label(cbar_label, fontsize=matrix_fontsize)
+    return fig
+
+
+def corr_matrix_plot(matrix, title, *, vmin: float = -1.0, vmax: float = 1.0,
+                     cbar_label: str = "Pearson correlation coeff."):
+    """Correlation matrix panel (fixed [-1, 1] scale)."""
+    return _corr_matrix_fig(matrix, title, vmin=vmin, vmax=vmax,
+                            cbar_label=cbar_label)
+
+
+def corr_diff_plot(diff, title, *, vmax: float = 0.5,
+                   cbar_label: str = "Δ Pearson correlation coeff."):
+    """Signed difference panel with a symmetric colour scale."""
+    return _corr_matrix_fig(diff, title, vmin=-vmax, vmax=vmax,
+                            cbar_label=cbar_label)
 
 def plot_score_histo(
     scores: np.ndarray,

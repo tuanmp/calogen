@@ -22,6 +22,8 @@ class EvalConfig:
     energy_bins: int = 8
     make_pdf: bool = True
     seed: int = 42
+    outlier_frac_max: Optional[float] = 0.5  # drop events with E_tot/E_inc above this
+    corr_diff_vmax: float = 0.5             # symmetric color limit for Δcorr panels
 
     @classmethod
     def from_yaml(cls, path: str) -> "EvalConfig":
@@ -39,8 +41,14 @@ class EvalConfig:
         if not self.generators:
             raise ValueError("`generators` must contain at least one entry")
         for g in self.generators:
-            if "label" not in g or "path" not in g:
-                raise ValueError(f"generator entry missing label/path: {g}")
+            if "label" not in g:
+                raise ValueError(f"generator entry missing label: {g}")
+            if "path" not in g:
+                raise ValueError(f"generator entry missing path: {g}")
+        if self.outlier_frac_max is not None and self.outlier_frac_max <= 0:
+            raise ValueError("`outlier_frac_max` must be positive or null")
+        if self.corr_diff_vmax <= 0:
+            raise ValueError("`corr_diff_vmax` must be positive")
 
     def to_dict(self) -> dict:
         return asdict(self)

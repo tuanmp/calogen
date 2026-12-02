@@ -70,6 +70,28 @@ def layer_energy_corr(showers: np.ndarray, n_layers: int = N_LAYERS,
     return np.corrcoef(layer_frac, rowvar=False)
 
 
+def event_energy_frac(showers: np.ndarray, energies, n_layers: int = N_LAYERS,
+                      cells_per_layer: int = CELLS_PER_LAYER) -> np.ndarray:
+    """Per-event total deposited fraction E_tot/E_inc (outlier diagnostic)."""
+    data = showers.reshape(showers.shape[0], n_layers, cells_per_layer)
+    etot = data.sum(axis=(1, 2))
+    einc = np.asarray(energies, dtype=np.float64).reshape(-1)
+    return etot / np.maximum(einc, 1.0)
+
+
+def layer_energy_frac_corr(showers: np.ndarray, energies,
+                           n_layers: int = N_LAYERS,
+                           cells_per_layer: int = CELLS_PER_LAYER) -> np.ndarray:
+    """LxL Pearson correlation of per-event layer fractions E_l/E_inc."""
+    data = showers.reshape(showers.shape[0], n_layers, cells_per_layer)
+    einc = np.asarray(energies, dtype=np.float64).reshape(-1)
+    layer_e = data.sum(axis=2) / np.maximum(einc[:, None], 1.0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        corr = np.corrcoef(layer_e, rowvar=False)
+    # fully dead layers have zero variance -> undefined correlation
+    return np.nan_to_num(corr, nan=0.0)
+
+
 @dataclass
 class Observable:
     name: str
@@ -101,6 +123,8 @@ def _cell_energy(ctx):
 
 
 OBSERVABLES = {
+    "incident_energy": Observable("incident_energy", False, r"$E_{inc}$ [GeV]", "linear", "GeV",
+                                  lambda ctx: ctx.energies / 1e3),
     "e_tot_frac": Observable("e_tot_frac", False, r"$E_{tot}/E_{inc}$", "linear", "", e_tot_frac),
     "layer_energy_frac": Observable("layer_energy_frac", True, r"$E_l/E_{inc}$", "linear", "", layer_energy_frac),
     "active_fraction": Observable("active_fraction", True, "active cell fraction", "linear", "",
@@ -111,5 +135,5 @@ OBSERVABLES = {
     "width_x": Observable("width_x", True, r"$\sigma_x$ [mm]", "linear", "mm", _w_x),
     "width_y": Observable("width_y", True, r"$\sigma_y$ [mm]", "linear", "mm", _w_y),
     "layer_energy_corr": Observable("layer_energy_corr", False, "layer", "linear", "",
-                                    lambda ctx: layer_energy_corr(ctx.showers)),
+                                    lambda ctx: layer_energy_frac_corr(ctx.showers, ctx.energies)),
 }
