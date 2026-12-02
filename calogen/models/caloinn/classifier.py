@@ -87,7 +87,13 @@ class CaloINNCLF(NoiseContrastiveDensityRatioEstimator):
 
         self.save_hyperparameters(ignore=["generator", "net", "convert_func", "metrics", "_val_y_hat", "_val_y", "_test_y_hat", "_test_y", "_val_z"])
 
-    def get_input_from_batch(self, batch):
+    def get_input_from_batch(self, batch, return_samples: bool = False):
+        """Build the classifier input for a ``(truth, condition)`` batch.
+
+        With ``return_samples=True`` the raw truth‖generated arrays are also
+        returned (4-tuple, last element a dict) so diagnostics can save the
+        exact samples that were scored.  See ``Classifier.get_input_from_batch``.
+        """
 
         x_truth, c = batch
         x_gen = self.generator.conditional_generate(c, measure_gen_time=False).squeeze(1)
@@ -101,6 +107,8 @@ class CaloINNCLF(NoiseContrastiveDensityRatioEstimator):
 
         X_input = self.convert_func(X, c)
 
+        if return_samples:
+            return X_input, y, None, {"samples": X, "c": c, "space": "internal"}
         return X_input, y, None
 
     def estimate_density_ratio(self, x, c):
