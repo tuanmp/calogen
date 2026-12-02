@@ -71,9 +71,7 @@ class WhitenedNCESampler(BaseSampler):
 class InternalShowerSampler(BaseSampler):
     def __init__(self, config: str | Path, model_path: str | Path, device: str = "cuda"):
         super().__init__(config, model_path, device)
-
-    @torch.inference_mode()
-    def sample(self, c: torch.Tensor, Z: float, eval_mode: bool = False):
+    def sample(self, c: torch.Tensor, Z: float, min_score: float = 0.0, eval_mode: bool = False):
         """Sample from the generator given conditions c."""
         if eval_mode:
             self.model.eval()
@@ -85,6 +83,8 @@ class InternalShowerSampler(BaseSampler):
         density_ratio = self.model.estimate_density_ratio(x_gen, c)
         logits = torch.log(density_ratio)
         survival_prob = torch.clamp(density_ratio, max=Z) / Z
+        min_density_ratio = min_score / (1-min_score) if min_score > 0 else 0.0
+        survival_prob = torch.where(density_ratio >= min_density_ratio, survival_prob, torch.tensor(0.0, device=c.device))
         mask = torch.rand(num_samples, device=c.device) < survival_prob.squeeze()
 
         return {
@@ -103,9 +103,9 @@ class InternalShowerSampler(BaseSampler):
         return torch.cat([data[f"layer_{i}"] for i in range(num_layers)], dim=1)
 
     @torch.inference_mode()
-    def sample_and_decode(self, c: torch.Tensor, Z: float, eval_mode: bool = False):
+    def sample_and_decode(self, c: torch.Tensor, Z: float, min_score: float = 0.0, eval_mode: bool = False):
         """Sample from the generator given conditions c and decode to original space."""
-        sample_dict = self.sample(c, Z, eval_mode)
+        sample_dict = self.sample(c, Z, min_score, eval_mode)
         mask = sample_dict["mask"]
         x_gen = sample_dict["x_gen"][mask]
         c = sample_dict["c"][mask]
