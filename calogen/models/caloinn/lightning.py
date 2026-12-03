@@ -14,10 +14,17 @@ from scipy import stats
 from sklearn.metrics import brier_score_loss
 from torchmetrics import AUROC, MetricCollection
 
-from calogen.core import data_util
 from calogen.core import postprocess as torch_postprocess
 from calogen.core.diagnostics import TrainingDiagnostics
 from calogen.core.plotting import plot_latent_histo
+from calogen.data.data_util import (
+    add_noise,
+    postprocess,
+    preprocess,
+    save_data,
+    save_data_with_format,
+    truth_formats,
+)
 from calogen.models.base import BaseGenerativeModule
 from calogen.models.caloinn.cinn import CINN
 
@@ -87,6 +94,8 @@ class CaloINNLightningModule(BaseGenerativeModule):
         custom_noise=False,
         inspect_dimensions: list[int] = [0, 1, 2],
         num_noise_doses: int = 1,
+        dataset: str = "lemurs",
+        condition_keys: list[str] = [],
         **kwargs
     ):
         super().__init__()
@@ -115,6 +124,7 @@ class CaloINNLightningModule(BaseGenerativeModule):
         # Phase 2: Support direct data arrays from DataModule, bypassing
         # redundant HDF5 file reads. Legacy path (via setup_data_sample_path)
         # is kept for backwards compatibility.
+        truth_format = truth_formats[dataset]
         if init_data_x is not None and init_data_c is not None:
             sample_x = init_data_x
             sample_c = init_data_c
@@ -126,7 +136,8 @@ class CaloINNLightningModule(BaseGenerativeModule):
             assert setup_data_sample_path.endswith((".hdf5", ".h5")), (
                 "setup_data_sample_path must be an .hdf5 or .h5 file path"
             )
-            sample_x, sample_c, self.layer_boundaries = self.load_init_tensors()
+            sample_x, sample_c, extra_conditions, self.layer_boundaries = self.load_init_tensors(truth_format, condition_keys)
+            sample_c = torch.cat([sample_c, extra_conditions], dim=1)
         self.num_dim = int(sample_x.shape[1])
 
         # max_init_samples — randomly subsample init data to match
@@ -141,6 +152,7 @@ class CaloINNLightningModule(BaseGenerativeModule):
             rand_idx = torch.randperm(n_full_init)[: int(max_init_samples)]
             sample_x = sample_x[rand_idx]
             sample_c = sample_c[rand_idx]
+
 
         n_calib = min(int(actnorm_calibration_samples), int(sample_x.shape[0]))
         self._actnorm_calib_x = sample_x[:n_calib].detach()
@@ -159,51 +171,52 @@ class CaloINNLightningModule(BaseGenerativeModule):
 
         self.model = CINN(self.cinn_params, sample_x, sample_c)
 
-    def load_init_tensors(self):
+    def load_init_tensors(self, truth_format, condition_keys: list[str] = []):
 
         path = self.setup_data_sample_path
         max_init = self.hparams.get("max_init_samples", 10000)
         shuffle = self.hparams.get("shuffle_init_batch", True)
         rank_zero_info(f"Loading sample data from {path} to initialize model parameters...")
 
-        with h5py.File(path, "r") as f:
-            is_lemurs = "incident_energy" in f
+        # if is_lemurs:
+        from calogen.core.xml_handler import XMLHandler
+        from calogen.data.data_util import _build_data_dict
+        from calogen.data.sources import HDF5Source
 
-        if is_lemurs:
-            from calogen.core.xml_handler import XMLHandler
-            from calogen.data.data_util import _build_data_dict
-            from calogen.data.sources import HDF5Source
+        xml_handler = XMLHandler(
+            particle_name=self.xml_ptype,
+            filename=self.xml_path,
+        )
+        layer_boundaries = np.unique(xml_handler.GetBinEdges())
 
-            xml_handler = XMLHandler(
-                particle_name=self.xml_ptype,
-                filename=self.xml_path,
-            )
-            layer_boundaries = np.unique(xml_handler.GetBinEdges())
-
-            source = HDF5Source(path)
-            n = len(source)
-            n_sample = min(max_init, n)
-            if shuffle:
-                rng = np.random.RandomState(42)
-                idx = rng.choice(n, size=n_sample, replace=False)
-            else:
-                idx = np.arange(n_sample)
-            showers, energies = source.read_rows(idx)
-            showers = source.truth_format.flatten_showers(showers)
-            energies = source.truth_format.format_energy(energies)
-            
-            source.close()
-
-            sample_data = _build_data_dict(showers, energies, layer_boundaries)
+        source = HDF5Source(path, truth_format)
+        n = len(source)
+        n_sample = min(max_init, n)
+        if shuffle:
+            rng = np.random.RandomState(42)
+            idx = rng.choice(n, size=n_sample, replace=False)
         else:
-            sample_data, layer_boundaries = data_util.load_data(
-                path,
-                self.xml_ptype,
-                self.xml_path,
-            )
+            idx = np.arange(n_sample)
+        # showers, energies = source.read_rows(idx)
+        data_dict = source.read_rows(idx, condition_keys=condition_keys)
+        showers = data_dict['showers']
+        energies = data_dict['energies']
+        extra_conditions = data_dict['conditions']
+        showers = source.truth_format.flatten_showers(data_dict['showers'])
+        energies = source.truth_format.format_energy(data_dict['energies'])
+
+        source.close()
+
+        sample_data = _build_data_dict(showers, energies, layer_boundaries)
+        # else:
+        #     sample_data, layer_boundaries = data_util.load_data(
+        #         path,
+        #         self.xml_ptype,
+        #         self.xml_path,
+        #     )
 
         ds_params = self.hparams.get("dataset_params") or {}
-        x, c = data_util.preprocess(
+        x, c = preprocess(
             sample_data,
             layer_boundaries,
             ds_params.get("eps", 1.0e-10),
@@ -214,13 +227,14 @@ class CaloINNLightningModule(BaseGenerativeModule):
         )
 
         for _ in range(self.hparams.get("num_noise_doses", 1)):
-            x = data_util.add_noise(x, self.width_noise)
+            x = add_noise(x, self.width_noise)
 
         dtype = torch.get_default_dtype()
         x = torch.tensor(x, dtype=dtype)
         c = torch.tensor(c, dtype=dtype)
+        extra_conditions = torch.tensor(extra_conditions, dtype=dtype)
         
-        return x, c, layer_boundaries
+        return x, c, extra_conditions, layer_boundaries
 
     def setup(self, stage: str):
         # Phase 2: num_train_samples is set during __init__ from data size.
@@ -377,21 +391,6 @@ class CaloINNLightningModule(BaseGenerativeModule):
             loss = inn_loss
         return loss, inn_loss, kl_loss
 
-    def _apply_input_noise(self, x: torch.Tensor) -> torch.Tensor:
-        """Add uniform noise [0, width_noise) to input tensor.
-
-        NOTE (Phase 3): Legacy MyDataLoader already adds noise per-batch in
-        __next__, so the streaming dataset (PreprocessedStreamingDataset)
-        does the same in __iter__.  The training step therefore does NOT call
-        this method — adding noise here would apply it *twice*.
-
-        This method is kept for backwards-compatibility with dataloaders
-        that do not add noise (e.g., a vanilla TensorDataset).
-        """
-        if self.width_noise <= 0:
-            return x
-        return x + torch.rand_like(x) * self.width_noise
-
     def on_fit_start(self):
         if self.model.bayesian:
             self.model.enable_map()
@@ -426,7 +425,12 @@ class CaloINNLightningModule(BaseGenerativeModule):
             )
 
     def training_step(self, batch, batch_idx):
-        x, c = batch
+        # x, c = batch
+        x = batch['x']
+        c = batch['c']
+        e = batch['e']
+
+        c = torch.cat([e, c], dim=1)
         self.batch_number += 1
         self._run_batch_diagnostics = self.diagnostics.should_run_batch(self.current_epoch, batch_idx)
         self._diag_batch_idx = int(batch_idx)
@@ -443,7 +447,8 @@ class CaloINNLightningModule(BaseGenerativeModule):
     def on_training_batch_end(self, outputs: torch.Tensor | Mapping[str, Any] | None, batch: Any, batch_idx: int, dataloader_idx: int = 0) -> None:
 
         loss = outputs["loss"]
-        x, c = batch
+        # x, c = batch
+        x, _, _ = batch['x'], batch['e'], batch['c']
         self.log("train_loss", loss.detach(), on_step=True, on_epoch=True, prog_bar=True, batch_size=x.shape[0])
         self.log("train_loss_per_dim", loss.detach() / x.shape[1], on_step=True, on_epoch=True, prog_bar=True, batch_size=x.shape[0])
 
@@ -451,7 +456,11 @@ class CaloINNLightningModule(BaseGenerativeModule):
         self.validation_inspect_latent = []
 
     def validation_step(self, batch, batch_idx):
-        x, c = batch
+        x = batch['x']
+        c = batch['c']
+        e = batch['e']
+
+        c = torch.cat([e, c], dim=1)
         loss, inn_loss, kl_loss = self._compute_losses(x, c, run_diagnostics=False)
 
         z = self.model(x, c)[0][..., self.inspect_dimensions].half()
@@ -466,7 +475,7 @@ class CaloINNLightningModule(BaseGenerativeModule):
     def on_validation_batch_end(self, outputs: torch.Tensor | Mapping[str, Any] | None, batch: Any, batch_idx: int, dataloader_idx: int = 0) -> None:
 
         loss = outputs["loss"]
-        x, c = batch
+        x = batch['x']
         z = outputs["z"]
         self.validation_inspect_latent.append(z)
         self.log("val_loss", loss.detach(), on_step=False, on_epoch=True, prog_bar=True, batch_size=x.shape[0])
@@ -495,7 +504,11 @@ class CaloINNLightningModule(BaseGenerativeModule):
         self.test_inspect_latent = []
         
     def test_step(self, batch, batch_idx):
-        x, c = batch
+        x = batch['x']
+        c = batch['c']
+        e = batch['e']
+
+        c = torch.cat([e, c], dim=1)
         # Phase 3: noise is in dataloader, not here
         loss, inn_loss, kl_loss = self._compute_losses(x, c, run_diagnostics=False)
         z = self.model(x, c)[0][..., self.inspect_dimensions].half()
@@ -505,7 +518,7 @@ class CaloINNLightningModule(BaseGenerativeModule):
 
     def on_test_batch_end(self, outputs: torch.Tensor | Mapping[str, Any] | None, batch: Any, batch_idx: int, dataloader_idx: int = 0) -> None:
         loss = outputs["loss"]
-        x, c = batch
+        x = batch['x']
         z = outputs["z"]
         self.test_inspect_latent.append(z)
         self.log("test_loss", loss, on_step=False, on_epoch=True, batch_size=x.shape[0])
@@ -536,7 +549,10 @@ class CaloINNLightningModule(BaseGenerativeModule):
 
     def predict_step(self, batch, batch_idx, dataloader_idx=0):
         # Generate once per predict run; Lightning still requires a predict dataloader.
-        x, c = batch
+        c = batch['c']
+        e = batch['e']
+
+        c = torch.cat([e, c], dim=1)
 
         samples, t = self.conditional_generate(c, measure_gen_time=True)
         # self.log("predict_gen_time", t / c.shape[0], on_step=False, on_epoch=True, prog_bar=True, batch_size=c.shape[0])
@@ -565,13 +581,17 @@ class CaloINNLightningModule(BaseGenerativeModule):
     def conditional_generate(
         self,
         incident_energies: torch.Tensor,
+        conditions: Optional[torch.Tensor] = None,
         measure_gen_time=False,
     ):
         self.model.eval()
         device = self.device
 
         t1 = time.time()
-        samples = self.model.sample(1, incident_energies.to(device))
+        c = incident_energies
+        if conditions is not None:
+            c = torch.cat([incident_energies, conditions], dim=1)
+        samples = self.model.sample(1, c.to(device))
         t_diff = time.time() - t1
 
         if measure_gen_time:
@@ -583,7 +603,7 @@ class CaloINNLightningModule(BaseGenerativeModule):
     # ------------------------------------------------------------------
 
     @torch.inference_mode()
-    def generate_single_energy(self, energy, num_samples, batch_size=1000, output_file=None):
+    def generate_single_energy(self, energy, conditions=None, num_samples=1000, batch_size=1000, output_file=None):
         """Generate samples at a single incident energy (ds1-style).
 
         Parameters
@@ -606,12 +626,19 @@ class CaloINNLightningModule(BaseGenerativeModule):
         device = self.device
 
         energies = torch.full((num_samples, 1), 2 ** energy / 1e3, device=device)
+        conditional_input = energies
+
+        c = None
+        if conditions is not None:
+            c = torch.full((num_samples, conditions.shape[1]), conditions, device=device)
+
+            conditional_input = torch.cat([energies, c], dim=1)
 
         samples = torch.zeros((num_samples, 1, self.num_dim), device=device)
         for batch in range((num_samples + batch_size - 1) // batch_size):
             start = batch_size * batch
             stop = min(batch_size * (batch + 1), num_samples)
-            samples[start:stop] = self.model.sample(1, energies[start:stop])
+            samples[start:stop] = self.model.sample(1, conditional_input[start:stop])
 
         samples = samples[:, 0, ...]
         samples = samples - self.width_noise * self.hparams.get("num_noise_doses", 1)  # Remove noise added during preprocessing
@@ -628,9 +655,9 @@ class CaloINNLightningModule(BaseGenerativeModule):
         if output_file is not None:
             truth_format = getattr(self.trainer.datamodule, "truth_format", None)
             if truth_format is not None:
-                data_util.save_data_with_format(data_np, output_file, truth_format)
+                save_data_with_format(data_np, output_file, truth_format)
             else:
-                data_util.save_data(data_np, filename=output_file)
+                save_data(data_np, filename=output_file)
 
         return data_np
 
@@ -777,9 +804,9 @@ class CaloINNLightningModule(BaseGenerativeModule):
         if output_file is not None:
             truth_format = getattr(self.trainer.datamodule, "truth_format", None)
             if truth_format is not None:
-                data_util.save_data_with_format(data_np, output_file, truth_format)
+                save_data_with_format(data_np, output_file, truth_format)
             else:
-                data_util.save_data(data_np, filename=output_file)
+                save_data(data_np, filename=output_file)
 
         return data_np
 
@@ -930,7 +957,7 @@ class CaloINNLightningModule(BaseGenerativeModule):
         energies_np = energies.cpu().numpy()
         samples -= self.width_noise * self.hparams.get("num_noise_doses", 1)  # Remove noise added during preprocessing
 
-        data = data_util.postprocess(
+        data = postprocess(
             samples, energies_np,
             layer_boundaries=self.layer_boundaries,
             threshold=self.width_noise * self.hparams.get("num_noise_doses", 1),
@@ -938,6 +965,6 @@ class CaloINNLightningModule(BaseGenerativeModule):
         )
 
         if output_file is not None:
-            data_util.save_data(data, filename=output_file)
+            save_data(data, filename=output_file)
 
         return data

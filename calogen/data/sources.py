@@ -20,13 +20,13 @@ class HDF5Source:
     the file handle so DataLoader multiprocessing works.
     """
 
-    def __init__(self, file_path: str):
+    def __init__(self, file_path: str, truth_format: TruthFormat) -> None:
         self.file_path = file_path
         self._file = None
         self._lock = threading.Lock()
         with h5py.File(self.file_path, "r") as handle:
-            self._length = int(handle["showers"].shape[0])
-        self.truth_format = TruthFormat.detect_from_file(file_path)
+            self._length = int(handle[truth_format.data_key].shape[0])
+        self.truth_format = truth_format
 
     def __len__(self) -> int:
         return self._length
@@ -43,11 +43,20 @@ class HDF5Source:
             self._file.close()
             self._file = None
 
-    def read_rows(self, indices: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    def read_rows(self, indices: np.ndarray, condition_keys: list[str]) -> dict[str, np.ndarray]:
         handle = self._get_file()
-        showers = _read_rows(handle["showers"], indices)
+        showers = _read_rows(handle[self.truth_format.data_key], indices)
         energies = _read_rows(handle[self.truth_format.energy_key], indices)
-        return showers, energies
+        condition_arrays = []
+        for key in condition_keys:
+            assert key in handle, f"Condition key '{key}' not found in HDF5 file."
+            condition_arrays.append(_read_rows(handle[key], indices))
+        
+        return {
+            "showers": showers,
+            "energies": energies,
+            "conditions": np.stack(condition_arrays, axis=1).reshape(indices.shape[0], -1) if len(condition_keys) > 0 else np.zeros((len(indices), 0), dtype=np.float32),
+        }
 
     def __getstate__(self):
         state = self.__dict__.copy()
@@ -63,6 +72,8 @@ class MemmapSource:
     def __init__(self, meta_path: str, truth_format: TruthFormat) -> None:
         self.truth_format = truth_format
         self.meta_path = meta_path
+        with open(meta_path, "r") as f:
+            self._meta = json.load(f)
         self._lock = threading.Lock()
         self._arrays = None
         self._length = None
@@ -90,10 +101,19 @@ class MemmapSource:
                     self._length = int(arrays["x"].shape[0])
         return self._arrays
 
-
-    def read_rows(self, indices: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    def read_rows(self, indices: np.ndarray, condition_keys: list[str]) -> dict[str, np.ndarray]:
         arrays = self._get_arrays()
-        return arrays["x"][indices], arrays["c"][indices]
+        cached_keys = tuple(self._meta["condition_keys"])
+        lookup = {key: i for i, key in enumerate(cached_keys)}
+        missing = [key for key in condition_keys if key not in lookup]
+        if missing:
+            raise ValueError(f"Condition keys {missing} not found in memmap cache. Available keys: {cached_keys}")
+        condition_idx = [lookup[key] for key in condition_keys]
+        return {
+            "showers": arrays["x"][indices],
+            "energies": arrays["e"][indices],
+            "conditions": arrays["c"][indices][:, condition_idx].reshape(indices.shape[0], -1) if len(condition_keys) > 0 else np.zeros((len(indices), 0), dtype=np.float32),
+        }
 
     def __getstate__(self):
         state = self.__dict__.copy()

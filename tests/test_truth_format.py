@@ -2,21 +2,20 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
+import h5py
 import numpy as np
 import pytest
-import h5py
-import os
 
 # calogen must be importable (project root on PYTHONPATH; see pyproject).
-from calogen.core.data_util import (
+from calogen.data.data_util import (
     TruthFormat,
+    get_energy_and_sorted_layers,
     save_data,
     save_data_with_format,
-    get_energy_and_sorted_layers,
 )
-
 
 # ---------------------------------------------------------------------------
 # Fixtures

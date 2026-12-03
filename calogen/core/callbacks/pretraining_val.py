@@ -3,11 +3,12 @@
 import os
 
 import torch
-from calogen.core.plotting import plot_latent_histo
 from lightning import LightningModule, Trainer
 from lightning.pytorch import Callback
 from lightning.pytorch.utilities import rank_zero_info
 from tqdm import tqdm
+
+from calogen.core.plotting import plot_latent_histo
 
 
 class PretrainingValidationCallback(Callback):
@@ -22,8 +23,8 @@ class PretrainingValidationCallback(Callback):
             pl_module.eval()
             with torch.inference_mode():
                 for i, batch in tqdm(enumerate(dataloader)):
-                    batch = [x.to(pl_module.device) for x in batch]
-                    dim = batch[0].shape[1]
+                    batch = {k: v.to(pl_module.device) for k, v in batch.items()} #[x.to(pl_module.device) for x in batch]
+                    dim = batch['x'].shape[1]
                     outputs = pl_module.validation_step(batch, i)
                     loss = outputs["loss"]
                     z = outputs["z"]

@@ -64,6 +64,8 @@ data:
     batch_size: 1024
     xml_path: configs/binning_lemurs_fcceeallegro.xml
     xml_ptype: photon
+    dataset: lemurs
+    condition_keys: ["incident_theta", "incident_phi"]
     val_frac: 0.01
     eps: 0.0000000001
     u0up_cut: 0.20
@@ -75,7 +77,6 @@ data:
     shuffle: true
     num_workers: 2
     predict_batch_size: 1000
-    eval_dataset: "1-photons"
     cache_mode: memmap
     cache_dir: /sps/atlas/t/tpham/cache/calogen/fcceeallegro
     cache_chunk: 10000
@@ -95,6 +96,8 @@ model:
     xml_ptype: photon
     enable_diagnostics: false
     inspect_dimensions: [0, 5, 10, 100, 400, 1000, 3000, 5000, 6000]
+    dataset: lemurs
+    condition_keys: ["incident_theta", "incident_phi"]
     dataset_params:
       xml_ptype: photon
       eps: 0.0000000001
@@ -102,7 +105,6 @@ model:
       u0low_cut: 0.0
       pt_rew: 1.0
       dep_cut: 600
-      eval_dataset: "1-photons"
     optimizer_params:
       lr: 0.00001
       betas: [0.9, 0.999]

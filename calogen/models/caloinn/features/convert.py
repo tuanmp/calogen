@@ -20,9 +20,9 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from calogen.core import data_util
 from calogen.core import postprocess as torch_postprocess
 from calogen.core.caloch_eval.HighLevelFeatures import HighLevelFeatures
+from calogen.data import data_util
 from calogen.data.hlf import compute_hlf_xml_geometry, get_hlf_constants
 from calogen.data.preprocess import scale_shower_torch, voxel_cutoff_torch
 from calogen.models.caloinn.features.representation import internal_to_classifier_input

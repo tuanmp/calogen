@@ -13,9 +13,11 @@ from __future__ import annotations
 import sys
 
 from calogen.core import data_util as _data_util
-from calogen.core import lemurs as _lemurs
+
+# from calogen.core import lemurs as _lemurs
 from calogen.core import postprocess as _torch_postprocess
-from calogen.core import sharded as _sharded
+
+# from calogen.core import sharded as _sharded
 from calogen.core import xml_handler as _xml_handler
 from calogen.data.datamodules import caloinn as _caloinn_datamodule
 from calogen.models.caloinn import classifier as _caloinn_classifier
@@ -36,8 +38,8 @@ _ALIASES = {
     "classifier": _caloinn_classifier,
     "icaloflow_classifier": _icaloflow_classifier,
     # shared low-level modules referenced by old checkpoints
-    "lemurs_data": _lemurs,
-    "sharded_data": _sharded,
+    # "lemurs_data": _lemurs,
+    # "sharded_data": _sharded,
     "XMLHandler": _xml_handler,
     "data_util": _data_util,
     "torch_postprocess": _torch_postprocess,

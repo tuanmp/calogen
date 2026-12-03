@@ -7,8 +7,9 @@ import torch
 import torch.nn as nn
 
 from calogen.models.caloinn.blocks import *
-from calogen.models.caloinn.vblinear import VBLinear
 from calogen.models.caloinn.distributions import ConditionalBaseDistribution
+from calogen.models.caloinn.vblinear import VBLinear
+
 
 class Subnet(nn.Module):
     """ This class constructs a subnet for the coupling blocks """
@@ -181,7 +182,6 @@ class CINN(nn.Module):
         """
         super(CINN, self).__init__()
         self.params = params
-        self.num_dim = data.shape[1]
 
         self.norm_m = None
         self.bayesian = params.get("bayesian", False)
@@ -195,15 +195,19 @@ class CINN(nn.Module):
             self.bayesian_layers = []
 
         self.initialize_normalization(data, cond)
-        self.define_model_architecture(self.num_dim)
+        self.define_model_architecture(data.shape[1], cond.shape[1])
 
     def forward(self, x, c, rev=False, jac=True):
+        # only log transform energy if requested, energy is always the first condition
+        energy = c[:, :1]
         if self.log_cond:
-            c_norm = torch.log10(c) # use log10 for all the models (add a rescaling option)
+            e_norm = torch.log10(energy) # use log10 for all the models (add a rescaling option)
         else:
-            c_norm = c
+            e_norm = energy
         if self.pre_subnet:
-            c_norm = self.pre_subnet(c_norm)
+            e_norm = self.pre_subnet(e_norm)
+
+        c_norm = torch.cat((e_norm, c[:, 1:]), dim=1)
 
         return self.model.forward(x, c_norm, rev=rev, jac=jac)
 
@@ -331,7 +335,7 @@ class CINN(nn.Module):
 
         print('num samples out of bounds:', torch.count_nonzero(torch.max(torch.abs(data), dim=1)[0] > self.params.get("bounds_init", 10)).item())
 
-    def define_model_architecture(self, in_dim):
+    def define_model_architecture(self, in_dim, cond_dim):
         """ Create a ReversibleGraphNet model based on the settings, using
         SubnetConstructor as the subnet constructor """
 
@@ -341,7 +345,7 @@ class CINN(nn.Module):
             self.norm_b = torch.zeros(in_dim)
 
         nodes = [ff.InputNode(in_dim, name="inp")]
-        cond_node = ff.ConditionNode(1, name="cond")
+        cond_node = ff.ConditionNode(cond_dim, name="cond")
 
         if self.use_norm:
                 nodes.append(ff.Node(

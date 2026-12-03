@@ -19,6 +19,7 @@ notebooks/
 configs/
 assets/
 slurm_logs/
+run/
 
 uv.lock
 AGENTS.md

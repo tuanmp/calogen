@@ -32,7 +32,7 @@ class ActNormWarmupCallback(L.Callback):
                 n_pending += 1
         return n_pending
 
-    def _get_calibration_batch(self, trainer: L.Trainer, pl_module: L.LightningModule) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    def _get_calibration_batch(self, trainer: L.Trainer, pl_module: L.LightningModule) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         if self.calibration_source == "module_cache":
             if hasattr(pl_module, "get_actnorm_calibration_batch"):
                 batch = pl_module.get_actnorm_calibration_batch(max_samples=self.num_samples)
@@ -50,7 +50,10 @@ class ActNormWarmupCallback(L.Callback):
 
         loader = datamodule.train_dataloader()
         batch = next(iter(loader))
-        x, c = batch
+        # x, c = batch
+        x, c ,e = batch['x'], batch['c'], batch['e']
+        c = torch.cat([e, c], dim=1)  # Concatenate energy and conditions for conditioning
+
         return x[: self.num_samples], c[: self.num_samples]
 
     def on_fit_start(self, trainer: L.Trainer, pl_module: L.LightningModule):

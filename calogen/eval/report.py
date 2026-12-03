@@ -8,6 +8,7 @@ from typing import List
 
 import numpy as np
 
+from calogen.data.data_util import truth_formats
 from calogen.eval.config import EvalConfig
 from calogen.eval.io import load_showers
 from calogen.eval.metrics import MetricRecord, distribution_metrics
@@ -77,12 +78,14 @@ def evaluate_lemurs(cfg: EvalConfig) -> EvalResult:
         if n not in OBSERVABLES:
             raise ValueError(f"Unknown observable {n!r}; valid: {sorted(OBSERVABLES)}")
 
-    print("Loading showers...")
+    truth_format = truth_formats['lemurs']
 
-    truth = load_showers(cfg.truth, "GEANT4", max_events=cfg.max_events,
+    print("Loading showers...")
+    
+    truth = load_showers(cfg.truth, "GEANT4", max_events=cfg.max_events, truth_format=truth_format,
                          threshold_mev=cfg.threshold_mev,
                          energy_range=cfg.energy_range, seed=cfg.seed)
-    gens = [load_showers(g["path"], g["label"], max_events=cfg.max_events,
+    gens = [load_showers(g["path"], g["label"], max_events=cfg.max_events, truth_format=truth_format,
                          threshold_mev=cfg.threshold_mev,
                          energy_range=cfg.energy_range, seed=cfg.seed)
             for g in cfg.generators]

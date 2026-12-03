@@ -4,7 +4,7 @@ from torch.utils.data import DataLoader
 from torchmetrics.utilities import rank_zero_info
 
 from calogen.core.xml_handler import XMLHandler
-from calogen.data.data_util import TruthFormat
+from calogen.data.data_util import truth_formats
 
 from ..datasets.caloinn import (
     CaloINNDataset,
@@ -31,6 +31,7 @@ class CaloINNDataModule(BaseDataModule, MemmapMixin):
         batch_size: int,
         xml_path: str,
         xml_ptype: str = "pion",
+        dataset: str = "lemurs",
         val_frac: float = 0.01,
         eps: float = 1e-10,
         u0up_cut: float = 7.0,
@@ -41,12 +42,12 @@ class CaloINNDataModule(BaseDataModule, MemmapMixin):
         shuffle: bool = True,
         num_workers: int = 0,
         predict_batch_size: int = 1000,
-        eval_dataset: str = "1-pions",
         cache_mode: str = "none",
         cache_dir: str = "",
         cache_chunk: int = 1024,
         predict_multiplier: int = 1,
         num_noise_doses: int = 1,
+        condition_keys: list[str] = [],
         **kwargs,
     ):
         super().__init__(
@@ -68,7 +69,6 @@ class CaloINNDataModule(BaseDataModule, MemmapMixin):
         self.rew = rew
         self.dep_cut = dep_cut
         self.width_noise = width_noise
-        self.eval_dataset = eval_dataset
         self.cache_mode = cache_mode
         self.cache_dir = cache_dir or "/tmp/caloinn_cache"
         self.cache_chunk = cache_chunk
@@ -77,9 +77,12 @@ class CaloINNDataModule(BaseDataModule, MemmapMixin):
         # Load layer boundaries once (shared across splits)
         xml_handler = XMLHandler(particle_name=xml_ptype, filename=xml_path)
         self.layer_boundaries = np.unique(xml_handler.GetBinEdges())
+        self.dataset = dataset
+        self.truth_format = truth_formats[dataset]  # set during setup() from source
+        self.condition_keys = condition_keys    
 
         self.num_train_samples = 0
-        self.truth_format = TruthFormat.detect_from_file(self.data_path)  # set during setup() from source
+        # self.truth_format = TruthFormat.detect_from_file(self.data_path)  # set during setup() from source
     
     # ------------------------------------------------------------------
     #  Lightning DataModule interface
@@ -88,7 +91,7 @@ class CaloINNDataModule(BaseDataModule, MemmapMixin):
     def setup(self, stage=None):
 
         # no compute filter indices. usee all
-        source = HDF5Source(self.data_path)
+        source = HDF5Source(self.data_path, self.truth_format)
 
         train_valid = np.arange(len(source), dtype=np.int64)
 
@@ -124,13 +127,14 @@ class CaloINNDataModule(BaseDataModule, MemmapMixin):
         
         ds_kwargs = dict(
             layer_boundaries=self.layer_boundaries,
+            condition_keys=self.condition_keys,
             eps=self.eps, 
             u0up_cut=self.u0up_cut,
             u0low_cut=self.u0low_cut, 
             rew=self.rew, 
             dep_cut=self.dep_cut,
             width_noise=self.width_noise, 
-            num_noise_doses=self.num_noise_doses
+            num_noise_doses=self.num_noise_doses,
         )
         self._train_dataset = CaloINNDataset(
             source=train_source,
@@ -146,12 +150,13 @@ class CaloINNDataModule(BaseDataModule, MemmapMixin):
         # build test set
         print(f"📦 Building test/predict dataset from {self.val_data_path}...")
         # val_valid = self._compute_filter_indices(self.val_data_path)
-        val_source = HDF5Source(self.val_data_path)
+        val_source = HDF5Source(self.val_data_path, self.truth_format)
         val_valid = np.arange(len(val_source), dtype=np.int64)
         self._test_dataset = CaloINNDataset(
             source=val_source,
             indices=val_valid,
             layer_boundaries=self.layer_boundaries,
+            condition_keys=self.condition_keys,
             eps=self.eps,
             u0up_cut=self.u0up_cut,
             u0low_cut=self.u0low_cut,
@@ -178,6 +183,8 @@ class RawShowerDataModule(BaseDataModule, MemmapMixin):
         cache_dir: str = "",
         cache_chunk: int = 1024,
         predict_multiplier: int = 1,
+        dataset     : str = "lemurs",
+        condition_keys: list[str] = [],
         **kwargs,
     ):
         super().__init__(
@@ -202,13 +209,15 @@ class RawShowerDataModule(BaseDataModule, MemmapMixin):
 
         # Sampling helpers: the neural sampler consumes incident energies in
         # GeV, while this datamodule yields the raw MeV values.
-        self.truth_format = TruthFormat.detect_from_file(self.data_path)
+        # self.truth_format = TruthFormat.detect_from_file(self.data_path)
+        self.truth_format = truth_formats[dataset]
+        self.condition_keys = condition_keys
         self.condition_scale = 1.0e-3
 
     def setup(self, stage=None):
     
         # no compute filter indices. usee all
-        source = HDF5Source(self.data_path)
+        source = HDF5Source(self.data_path, self.truth_format)
     
         train_valid = np.arange(len(source), dtype=np.int64)
     
@@ -245,20 +254,23 @@ class RawShowerDataModule(BaseDataModule, MemmapMixin):
         self._train_dataset = RawShowerDataset(
             source=train_source,
             indices=train_indices, 
+            condition_keys=self.condition_keys
         )
         self._val_dataset = RawShowerDataset(
             source=val_source,
             indices=val_indices,
+            condition_keys=self.condition_keys
         )
     
         # build test set
         print(f"📦 Building test/predict dataset from {self.val_data_path}...")
         # val_valid = self._compute_filter_indices(self.val_data_path)
-        val_source = HDF5Source(self.val_data_path)
+        val_source = HDF5Source(self.val_data_path, self.truth_format)
         val_valid = np.arange(len(val_source), dtype=np.int64)
         self._test_dataset = RawShowerDataset(
             source=val_source,
-            indices=val_valid
+            indices=val_valid,
+            condition_keys=self.condition_keys
         )
 
 class MultiSourceSampler(torch.utils.data.BatchSampler):
@@ -317,6 +329,8 @@ class ContrastiveRawShowerDataModule(BaseDataModule, MemmapMixin):
         num_workers: int = 0,
         predict_batch_size: int = 1000,
         predict_multiplier: int = 1,
+        dataset     : str = "lemurs",
+        condition_keys: list[str] = [],
         **kwargs,
     ):
         print(predict_batch_size)
@@ -336,15 +350,17 @@ class ContrastiveRawShowerDataModule(BaseDataModule, MemmapMixin):
 
         # Sampling helpers: the neural sampler consumes incident energies in
         # GeV, while this datamodule yields the raw MeV values.
-        self.truth_format = TruthFormat.detect_from_file(self.truth_data_path)
+        # self.truth_format = TruthFormat.detect_from_file(self.truth_data_path)
+        self.truth_format = truth_formats[dataset]
+        self.condition_keys = condition_keys
         self.condition_scale = 1.0e-3
 
 
     def setup(self, stage=None):
         
         # no compute filter indices. usee all
-        truth_source = HDF5Source(self.truth_data_path)
-        gen_source = HDF5Source(self.gen_data_path)
+        truth_source = HDF5Source(self.truth_data_path, self.truth_format)
+        gen_source = HDF5Source(self.gen_data_path, self.truth_format)
     
         truth_train_valid = np.arange(len(truth_source), dtype=np.int64)
         gen_train_valid = np.arange(len(gen_source), dtype=np.int64)
@@ -377,6 +393,7 @@ class ContrastiveRawShowerDataModule(BaseDataModule, MemmapMixin):
             gen_source=gen_source,
             truth_indices=np.sort(truth_train_valid[:n_truth_train]), 
             gen_indices=np.sort(gen_train_valid[:n_gen_train]),
+            condition_keys=self.condition_keys
         )
         self._train_sampler = MultiSourceSampler(
             indices=[self._train_dataset.truth_indices, self._train_dataset.gen_indices],
@@ -390,6 +407,7 @@ class ContrastiveRawShowerDataModule(BaseDataModule, MemmapMixin):
             gen_source=gen_source,
             truth_indices=np.sort(truth_train_valid[n_truth_train:]),
             gen_indices=np.sort(gen_train_valid[n_gen_train:]),
+            condition_keys=self.condition_keys
         )
         self._val_sampler = MultiSourceSampler(
             indices=[self._val_dataset.truth_indices, self._val_dataset.gen_indices],
@@ -403,10 +421,11 @@ class ContrastiveRawShowerDataModule(BaseDataModule, MemmapMixin):
         # val_source = HDF5Source(self.val_truth_data_path)
         # val_valid = np.arange(len(val_source), dtype=np.int64)
         self._test_dataset = ContrastiveRawShowerDataset(
-            truth_source=HDF5Source(self.val_truth_data_path),
-            gen_source=HDF5Source(self.val_gen_data_path),
-            truth_indices=np.arange(len(HDF5Source(self.val_truth_data_path)), dtype=np.int64),
-            gen_indices=np.arange(len(HDF5Source(self.val_gen_data_path)), dtype=np.int64)
+            truth_source=HDF5Source(self.val_truth_data_path, self.truth_format),
+            gen_source=HDF5Source(self.val_gen_data_path, self.truth_format),
+            condition_keys=self.condition_keys,
+            truth_indices=np.arange(len(HDF5Source(self.val_truth_data_path, self.truth_format)), dtype=np.int64),
+            gen_indices=np.arange(len(HDF5Source(self.val_gen_data_path, self.truth_format)), dtype=np.int64)
         )
         self._test_sampler = MultiSourceSampler(
             indices=[self._test_dataset.truth_indices, self._test_dataset.gen_indices],

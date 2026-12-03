@@ -18,13 +18,13 @@ import torch
 
 from calogen.core.lemurs import _transpose_and_flatten
 from calogen.data.data_util import TruthFormat
-from calogen.data.datasets.caloinn import CaloINNDataset
 from calogen.data.datamodules.caloinn import CaloINNDataModule
+from calogen.data.datasets.caloinn import CaloINNDataset
 from calogen.data.sources import HDF5Source, MemmapSource
 
 _LEMURS_GRID = (9, 16, 45)
 _LEMURS_CELLS = 9 * 16 * 45  # 6480
-_XML = os.path.join(os.path.dirname(__file__), "..", "configs", "binning_lemurs_fcceeallegro.xml")
+_XML = "binning_lemurs_fcceeallegro.xml"
 
 
 # ---------------------------------------------------------------------------
@@ -45,6 +45,20 @@ def _write_hdf5(path, n=4, grid=None, seed=0):
         f.create_dataset(ekey, data=energies)
     return showers, energies
 
+def _write_lemurs_hdf5(path, n=4, seed=0):
+    """Write a minimal LEMURS truth HDF5 with showers in (N, R, Phi, Z) layout."""
+    rng = np.random.RandomState(seed)
+    showers = (rng.rand(n, *_LEMURS_GRID) * 10.0).astype(np.float32)
+    ekey, energies = "incident_energy", (rng.rand(n) * 1000 + 1000).astype(np.float32)
+    theta_key, theta = "incident_theta", (rng.rand(n) * 0.1).astype(np.float32)
+    phi_key, phi = "incident_phi", (rng.rand(n) * 2 *np.pi).astype(np.float32)
+    with h5py.File(path, "w") as f:
+        f.create_dataset("showers", data=showers)
+        f.create_dataset(ekey, data=energies)
+        f.create_dataset(theta_key, data=theta)
+        f.create_dataset(phi_key, data=phi)
+
+    return showers, energies, theta, phi
 
 def _write_memmap(meta_path, n=4, dim=6, seed=0):
     """Write a raw memmap store (x, c) + manifest for MemmapSource."""
@@ -118,12 +132,30 @@ def test_detect_from_file_calochallenge(tmp_path):
 
 def test_hdf5source_reads_in_requested_order(tmp_path):
     p = str(tmp_path / "lemurs.h5")
-    raw, _ = _write_hdf5(p, n=5, grid=_LEMURS_GRID)
-    src = HDF5Source(p)
-    showers, _ = src.read_rows(np.array([4, 0, 2]))
-    np.testing.assert_array_equal(showers[0], raw[4])
-    np.testing.assert_array_equal(showers[1], raw[0])
-    np.testing.assert_array_equal(showers[2], raw[2])
+    raw_arrays = _write_lemurs_hdf5(p, n=5)
+    src = HDF5Source(p, truth_format=TruthFormat(energy_key="incident_energy", energy_is_1d=True, showers_grid_shape=_LEMURS_GRID, condition_keys=["incident_theta", "incident_phi"]))
+    data_dict = src.read_rows(np.array([4, 0, 2]))
+    showers = data_dict["showers"]
+    energies = data_dict["incident_energy"]
+    thetas = data_dict["incident_theta"]
+    phis = data_dict["incident_phi"]
+    raw_showers = raw_arrays[0]
+    np.testing.assert_array_equal(showers[0], raw_showers[4])
+    np.testing.assert_array_equal(showers[1], raw_showers[0])
+    np.testing.assert_array_equal(showers[2], raw_showers[2])
+    raw_energies = raw_arrays[1]
+    np.testing.assert_array_equal(energies[0], raw_energies[4])
+    np.testing.assert_array_equal(energies[1], raw_energies[0])
+    np.testing.assert_array_equal(energies[2], raw_energies[2])
+    raw_thetas = raw_arrays[2]
+    np.testing.assert_array_equal(thetas[0], raw_thetas[4])
+    np.testing.assert_array_equal(thetas[1], raw_thetas[0])
+    np.testing.assert_array_equal(thetas[2], raw_thetas[2])
+    raw_phis = raw_arrays[3]
+    np.testing.assert_array_equal(phis[0], raw_phis[4])
+    np.testing.assert_array_equal(phis[1], raw_phis[0])
+    np.testing.assert_array_equal(phis[2], raw_phis[2])
+
 
 
 def test_hdf5source_pickle_roundtrip(tmp_path):

@@ -23,14 +23,15 @@ class ShowerSet:
 def load_showers(
     path: str,
     label: str,
+    truth_format: TruthFormat,
     max_events: Optional[int] = None,
     threshold_mev: Optional[float] = None,
     energy_range: Optional[Tuple[float, float]] = None,
     seed: int = 42,
 ) -> ShowerSet:
-    fmt = TruthFormat.detect_from_file(path)
+
     with h5py.File(path, "r") as f:
-        n_total = int(f["showers"].shape[0])
+        n_total = int(f[truth_format.data_key].shape[0])
 
     rng = np.random.RandomState(seed)
     if max_events is not None and max_events < n_total:
@@ -38,19 +39,19 @@ def load_showers(
     else:
         idx = np.arange(n_total)
 
-    if fmt.showers_grid_shape is not None:
-        source = HDF5Source(path)
+    if truth_format.showers_grid_shape is not None:
+        source = HDF5Source(path, truth_format=truth_format)
         try:
-            showers, energies = source.read_rows(idx)
-            showers = source.truth_format.flatten_showers(showers)
-            energies = source.truth_format.format_energy(energies)
+            data_dict = source.read_rows(idx, condition_keys=[])
+            showers = source.truth_format.flatten_showers(data_dict["showers"])
+            energies = source.truth_format.format_energy(data_dict["energies"])
         finally:
             source.close()
 
     else:
         with h5py.File(path, "r") as f:
-            showers = np.asarray(f["showers"][idx], dtype=np.float32)
-            energies = np.asarray(f["incident_energies"][idx], dtype=np.float64).reshape(-1)
+            showers = np.asarray(f[truth_format.data_key][idx], dtype=np.float32)
+            energies = np.asarray(f[truth_format.energy_key][idx], dtype=np.float64).reshape(-1)
 
     if energy_range is not None:
         lo, hi = energy_range
@@ -65,6 +66,6 @@ def load_showers(
         label=label,
         showers=showers,
         energies=energies,
-        grid_shape=fmt.showers_grid_shape,
+        grid_shape=truth_format.showers_grid_shape,
         source_path=path,
     )

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
 import h5py
 import numpy as np
 import torch
+
+from calogen import data
 from calogen.core.caloch_eval import HighLevelFeatures as HLF
 from calogen.core.xml_handler import XMLHandler
 
@@ -13,7 +15,7 @@ from calogen.core.xml_handler import XMLHandler
 #  Truth format metadata
 # ═══════════════════════════════════════════════════════════════════════
 
-@dataclass
+@dataclass(frozen=True)
 class TruthFormat:
     """Records the truth HDF5 format so generated output can mirror it.
 
@@ -28,35 +30,11 @@ class TruthFormat:
     ====================  ===================  ========================
     """
 
-    energy_key: str = "incident_energies"
-    energy_is_1d: bool = False
-    showers_grid_shape: Optional[Tuple[int, ...]] = None
-
-    @staticmethod
-    def detect_from_file(file_path: str) -> "TruthFormat":
-        """Auto-detect truth format by inspecting an HDF5 file.
-
-        Detection strategy:
-        - If ``"incident_energy"`` (singular) exists → LEMURS format
-        - Otherwise → CaloChallenge format
-        """
-        with h5py.File(file_path, "r") as handle:
-            if "incident_energy" in handle:
-                showers_ds = handle["showers"]
-                ndim = showers_ds.ndim
-                if ndim > 2:
-                    # LEMURS: (N, R, Phi, Z) — key the grid shape from dims 1+
-                    grid_shape = tuple(int(s) for s in showers_ds.shape[1:])
-                else:
-                    grid_shape = None
-                return TruthFormat(
-                    energy_key="incident_energy",
-                    energy_is_1d=True,
-                    showers_grid_shape=grid_shape,
-                )
-
-        # CaloChallenge or similar flat format
-        return TruthFormat()
+    energy_key: str 
+    data_key: str
+    condition_keys: tuple[str, ...] 
+    energy_is_1d: bool
+    showers_grid_shape: tuple[int, ...]
 
     def unflatten_showers(self, flat: np.ndarray) -> np.ndarray:
         """Reshape flat showers (N, total_cells) to truth grid shape.
@@ -87,6 +65,22 @@ class TruthFormat:
             return energy.reshape(-1)
         return energy.reshape(-1, 1)
 
+truth_formats = {
+    "calo_challenge": TruthFormat(
+        energy_key="incident_energies",
+        data_key="showers",
+        condition_keys=(),
+        energy_is_1d=False,
+        showers_grid_shape=(720,),
+    ),
+    "lemurs": TruthFormat(
+        energy_key="incident_energy",
+        data_key="showers",
+        condition_keys=("incident_theta", "incident_phi"),
+        energy_is_1d=True,
+        showers_grid_shape=(9, 16, 45),
+    ),
+}
 
 # ═══════════════════════════════════════════════════════════════════════
 
