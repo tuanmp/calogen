@@ -8,10 +8,9 @@ try:
 except ImportError:
     from pytorch_lightning.cli import LightningCLI
 
-from calogen.core.trainer import Trainer
-
 # Register legacy checkpoint module aliases (side-effect import).
 import calogen.compat  # noqa: F401,E402  (legacy checkpoint module aliases)
+from calogen.core.trainer import Trainer
 
 
 def main():

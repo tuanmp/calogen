@@ -1,0 +1,116 @@
+# CaloDREAM (conditional flow matching) — LEMURS FCCeeALLEGRO gamma
+# Stage 2 of 2: the shape net. Generates 45x16x9 voxels from
+# [u(45), E, theta, phi, label(5)].
+#
+# Run:
+#   HDF5_USE_FILE_LOCKING=FALSE uv run python main.py fit \
+#       --config configs/calodream/train_lemurs_fcceeallegro_shape.yaml
+#
+# Quick check (1 batch, 1 val batch):
+#   ... --trainer.max_steps=1 --trainer.limit_val_batches=1
+#
+# Faithful to vit4hep@bad2e38 for FCCeeALLEGRO only: no cuts, no noise,
+# logit(delta=1e-6) + one global standardisation, label pinned to ALLEGRO.
+# use_torch_sdpa is true because xformers is not installed here (same maths).
+
+seed_everything: 2026
+
+trainer:
+  stage_dir: /pscratch/sd/p/pmtuan/calodream_runs
+  run_name: fcceeallegro_shape
+  accelerator: auto
+  devices: 1
+  precision: 32
+  max_epochs: -1
+  max_steps: 2000000
+  num_sanity_val_steps: 0
+  val_check_interval: 4000
+  # vit4hep clip_grad_norm: 1000 (norm), now handled by the Trainer.
+  gradient_clip_val: 1000.0
+  gradient_clip_algorithm: norm
+  logger:
+    - class_path: lightning.pytorch.loggers.CSVLogger
+      init_args:
+        save_dir: /pscratch/sd/p/pmtuan/calodream_runs/csv_logs
+        name: fcceeallegro_shape
+    - class_path: calogen.core.wandb.WandbLogger
+      init_args:
+        stage_dir: /pscratch/sd/p/pmtuan/calodream_runs/wandb
+        project: calogen_calodream
+        group: lemurs_fcceeallegro
+  callbacks:
+    - class_path: lightning.pytorch.callbacks.ModelCheckpoint
+      init_args:
+        monitor: val_loss
+        mode: min
+        save_top_k: 3
+        filename: "{step}-{val_loss:.4f}"
+        save_last: true
+        save_on_exception: true
+        verbose: true
+    - class_path: lightning.pytorch.callbacks.ModelCheckpoint
+      init_args:
+        every_n_train_steps: 100000
+        save_top_k: -1
+        filename: "step{step:07d}"
+    - class_path: lightning.pytorch.callbacks.LearningRateMonitor
+      init_args:
+        logging_interval: step
+
+model:
+  class_path: calogen.models.calodream.lightning.CaloDREAMModule
+  init_args:
+    stage: shape
+    shape: [45, 16, 9]
+    patch_shape: [3, 16, 1]
+    in_channels: 1
+    net_params:
+      dim: 3
+      condition_dim: 53
+      hidden_dim: 480
+      out_channels: 1
+      depth: 6
+      num_heads: 6
+      mlp_ratio: 4
+      attn_drop: 0.0
+      proj_drop: 0.0
+      pos_embedding_coords: cylindrical
+      temperature: 10000
+      learn_pos_embed: true
+      causal_attn: false
+      checkpoint_grads: false
+      num_patches: [[15, 1, 9]]
+      patch_dim: 48
+      use_torch_sdpa: true
+      use_rotary_emb: false
+    odeint_kwargs:
+      method: rk4
+      options:
+        step_size: 0.05
+    optimizer: AdamW
+    lr: 1.0e-4
+    betas: [0.9, 0.999]
+    eps: 1.0e-8
+    weight_decay: 1.0e-5
+    iterations: 2000000
+    scheduler: cosine
+    cosine_eta_min: 0.0
+
+data:
+  class_path: calogen.data.datamodules.calodream.CaloDREAMDataModule
+  init_args:
+    data_path: /pscratch/sd/p/pmtuan/lemurs/FCCeeALLEGRO/LEMURS_FCCeeALLEGRO_gamma_100kEvents_1GeV100GeV_GPSflat_train.h5
+    val_data_path: /pscratch/sd/p/pmtuan/lemurs/FCCeeALLEGRO/validation/LEMURS_FCCeeALLEGRO_gamma_100kEvents_1GeV100GeV_GPSflat_part10.h5
+    batch_size: 64
+    stage: shape
+    dataset: lemurs
+    condition_keys: ["incident_theta", "incident_phi"]
+    val_frac: 0.01
+    shuffle: true
+    num_workers: 2
+    cache_mode: memmap
+    cache_dir: /pscratch/sd/p/pmtuan/calodream_cache/fcceeallegro
+    cache_chunk: 10000
+    # Their fit window is the whole first file = the first 99942 rows here.
+    fit_n: 99942
+    fit_chunk: 4096

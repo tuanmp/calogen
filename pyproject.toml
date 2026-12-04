@@ -26,6 +26,7 @@ dependencies = [
     "tqdm",
     "wandb>=0.24.2",
     "seaborn",
+    "vit4hep",
 ]
 
 [dependency-groups]
@@ -39,3 +40,6 @@ testpaths = ["tests"]
 
 [tool.setuptools]
 package-dir = { "calogen" = "calogen" }
+
+[tool.uv.sources]
+vit4hep = { git = "https://github.com/tuanmp/vit4hep.git", rev = "bad2e38" }

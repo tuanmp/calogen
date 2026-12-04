@@ -55,7 +55,7 @@ class MemmapMixin:
         # Probe first batch for feature dimensions
         # x0, c0 = source.read_rows(np.arange(min(256, n)))
         data_dict = source.read_rows(np.arange(min(256, n)), condition_keys=source.truth_format.condition_keys)
-        x0, c0, e0 = data_dict["showers"], data_dict["conditions"], data_dict["energies"]
+        x0, c0, _ = data_dict["showers"], data_dict["conditions"], data_dict["energies"]
     
         dat_dir = os.path.dirname(meta_path)
         meta = {
@@ -65,7 +65,7 @@ class MemmapMixin:
             "fields": {
                 "x": {"file": f"{split}_x.dat", "shape": [n, *x0.shape[1:]], "dtype": "float32"},
                 "c": {"file": f"{split}_c.dat", "shape": [n, *c0.shape[1:]], "dtype": "float32"},
-                "e": {"file": f"{split}_e.dat", "shape": [n, *e0.shape[1:]], "dtype": "float32"},
+                "e": {"file": f"{split}_e.dat", "shape": [n, 1], "dtype": "float32"},
             },
     
         }

@@ -1,0 +1,106 @@
+# CaloDREAM (conditional flow matching) — LEMURS FCCeeALLEGRO gamma
+# Stage 1 of 2: the energy net. Generates u = 45 energy ratios from [E, theta, phi].
+#
+# Run:
+#   HDF5_USE_FILE_LOCKING=FALSE uv run python main.py fit \
+#       --config configs/calodream/train_lemurs_fcceeallegro_energy.yaml
+#
+# Quick check (3 batches, 2 val batches):
+#   ... --trainer.max_steps=3 --trainer.limit_val_batches=2
+#
+# Faithful to vit4hep@bad2e38 for FCCeeALLEGRO only: no cuts, no noise,
+# logit(delta=1e-6) + global standardisation, detector label pinned to ALLEGRO.
+# Optimiser follows their training/default.yaml (AdamW, lr 1e-4, cosine, wd 0.1).
+
+seed_everything: 2026
+
+trainer:
+  stage_dir: /pscratch/sd/p/pmtuan/calodream_runs
+  run_name: fcceeallegro_energy
+  accelerator: auto
+  devices: 1
+  precision: 32
+  max_epochs: -1
+  max_steps: 250000
+  num_sanity_val_steps: 0
+  val_check_interval: 4000
+  # vit4hep clip_grad_norm: 1000 (norm), now handled by the Trainer.
+  gradient_clip_val: 1000.0
+  gradient_clip_algorithm: norm
+  logger:
+    - class_path: lightning.pytorch.loggers.CSVLogger
+      init_args:
+        save_dir: /pscratch/sd/p/pmtuan/calodream_runs/csv_logs
+        name: fcceeallegro_energy
+    - class_path: calogen.core.wandb.WandbLogger
+      init_args:
+        stage_dir: /pscratch/sd/p/pmtuan/calodream_runs/wandb
+        project: calogen_calodream
+        group: lemurs_fcceeallegro
+  callbacks:
+    - class_path: lightning.pytorch.callbacks.ModelCheckpoint
+      init_args:
+        monitor: val_loss
+        mode: min
+        save_top_k: 3
+        filename: "{step}-{val_loss:.4f}"
+        save_last: true
+        save_on_exception: true
+        verbose: true
+    - class_path: lightning.pytorch.callbacks.ModelCheckpoint
+      init_args:
+        every_n_train_steps: 50000
+        save_top_k: -1
+        filename: "step{step:07d}"
+    - class_path: lightning.pytorch.callbacks.LearningRateMonitor
+      init_args:
+        logging_interval: step
+
+model:
+  class_path: calogen.models.calodream.lightning.CaloDREAMModule
+  init_args:
+    stage: energy
+    shape: [45]
+    net_params:
+      dims_in: 45
+      dims_c: 3
+      dim_embedding: 64
+      nhead: 4
+      num_encoder_layers: 4
+      num_decoder_layers: 4
+      dim_feedforward: 512
+      dropout: 0.0
+      activation: relu
+      embeds: false
+      encode_t_scale: 30
+      encode_t_dim: 64
+    odeint_kwargs:
+      method: rk4
+      options:
+        step_size: 0.05
+    optimizer: AdamW
+    lr: 1.0e-4
+    betas: [0.9, 0.999]
+    eps: 1.0e-8
+    weight_decay: 0.1
+    iterations: 250000
+    scheduler: cosine
+    cosine_eta_min: 0.0
+
+data:
+  class_path: calogen.data.datamodules.calodream.CaloDREAMDataModule
+  init_args:
+    data_path: /pscratch/sd/p/pmtuan/lemurs/FCCeeALLEGRO/LEMURS_FCCeeALLEGRO_gamma_100kEvents_1GeV100GeV_GPSflat_train.h5
+    val_data_path: /pscratch/sd/p/pmtuan/lemurs/FCCeeALLEGRO/validation/LEMURS_FCCeeALLEGRO_gamma_100kEvents_1GeV100GeV_GPSflat_part10.h5
+    batch_size: 256
+    stage: energy
+    dataset: lemurs
+    condition_keys: ["incident_theta", "incident_phi"]
+    val_frac: 0.01
+    shuffle: true
+    num_workers: 2
+    cache_mode: memmap
+    cache_dir: /pscratch/sd/p/pmtuan/calodream_cache/fcceeallegro
+    cache_chunk: 10000
+    fit_n: 100000
+    fit_chunk: 4096
