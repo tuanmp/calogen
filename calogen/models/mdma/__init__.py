@@ -1,5 +1,6 @@
 """MDMA mean-field WGAN model package."""
 
+from calogen.models.mdma.lightning import CaloMDMAModule
 from calogen.models.mdma.model import (
     Block,
     CloudNorm,
@@ -16,4 +17,5 @@ __all__ = [
     "CloudNorm",
     "Block",
     "CosineWarmupScheduler",
+    "CaloMDMAModule",
 ]
