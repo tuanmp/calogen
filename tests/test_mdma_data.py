@@ -215,3 +215,50 @@ def test_preprocess_batch_collate_and_dataset_keys(h5_source):
     assert out["incident_energy"].shape == (2, 1)
     with pytest.raises(ValueError, match="condition_keys"):
         md.CaloMDMADataset(source, np.arange(len(showers)), pre, condition_keys=("incident_phi", "incident_theta"))
+
+
+def test_datamodule_split_batches_and_truth_names(tmp_path):
+    from calogen.data.datamodules.mdma import CaloMDMADataModule
+
+    tr = tmp_path / "train.h5"; va = tmp_path / "val.h5"
+    _make_h5(tr, n=16, seed=0)
+    _s_val, e_val, _th, _ph = _make_h5(va, n=8, seed=5)
+    dm = CaloMDMADataModule(
+        str(tr), str(va), batch_size=4, val_frac=0.25, shuffle=False,
+        cache_mode="none", fit_n=8, fit_chunk=8, hit_count_bins=4, num_workers=0,
+        predict_batch_size=4,
+    )
+    dm.setup()
+    assert dm.num_train_samples == 12
+    assert isinstance(dm.stats, md.MDMAStats)
+    batch = next(iter(dm.train_dataloader()))
+    for key in ("points", "mask", "cond", "hit_count", "incident_energy", "incident_theta", "incident_phi"):
+        assert key in batch
+    assert batch["points"].shape[0] == 4 and batch["mask"].dtype == torch.bool
+    assert (~batch["mask"]).sum(1).tolist() == batch["hit_count"].tolist()
+    test_batch = next(iter(dm.test_dataloader()))
+    np.testing.assert_allclose(
+        test_batch["incident_energy"].numpy().reshape(-1), e_val[:4], rtol=1e-6
+    )
+
+
+def test_datamodule_memmap_and_bad_cache_mode(tmp_path):
+    from calogen.data.datamodules.mdma import CaloMDMADataModule
+
+    tr = tmp_path / "train.h5"; va = tmp_path / "val.h5"
+    _make_h5(tr, n=16, seed=0); _make_h5(va, n=8, seed=5)
+    cache = tmp_path / "cache"
+    kw = dict(data_path=str(tr), val_data_path=str(va), batch_size=4, val_frac=0.25,
+              shuffle=False, fit_n=8, fit_chunk=8, hit_count_bins=4, num_workers=0,
+              cache_dir=str(cache))
+    dm = CaloMDMADataModule(cache_mode="memmap", **kw)
+    dm.setup()
+    batch = next(iter(dm.train_dataloader()))
+    assert batch["points"].ndim == 3
+    assert any(cache.glob("train_*.json")) and any(cache.glob("val_*.json"))
+    dm_again = CaloMDMADataModule(cache_mode="memmap", **kw)
+    dm_again.setup()
+    assert next(iter(dm_again.val_dataloader()))["points"].shape[0] == 4
+    bad = CaloMDMADataModule(cache_mode="bogus", **{**kw, "cache_dir": ""})
+    with pytest.raises(ValueError, match="cache_mode"):
+        bad.setup()
