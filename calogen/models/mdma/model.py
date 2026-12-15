@@ -11,23 +11,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.nn.utils.parametrizations import spectral_norm as _spectral_norm
-
-
-def _apply_spectral_norm(linear):
-    """Spectral-norm parametrization with converged initial singular vectors.
-
-    The parametrization runs one power iteration per training forward; running
-    extra iterations at construction makes repeated forward passes on fixed
-    weights numerically deterministic (no measurable padding leakage).
-    """
-    linear = _spectral_norm(linear)
-    for name, plist in linear.parametrizations.items():
-        for sn in plist:
-            if hasattr(sn, "_power_method") and hasattr(plist, "original"):
-                mat = sn._reshape_weight_to_matrix(plist.original)
-                sn._power_method(mat, 256)
-    return linear
+from torch.nn.utils import spectral_norm
 
 
 class CosineWarmupScheduler(torch.optim.lr_scheduler._LRScheduler):
@@ -62,10 +46,10 @@ class MultiheadL2Attention(nn.Module):
             self.head_dim * num_heads == embed_size
         ), "Embedding size should be divisible by number of heads"
 
-        self.q_linear = _apply_spectral_norm(nn.Linear(embed_size, embed_size, bias=False))
-        self.k_linear = _apply_spectral_norm(nn.Linear(embed_size, embed_size, bias=False))
-        self.v_linear = _apply_spectral_norm(nn.Linear(embed_size, embed_size, bias=False))
-        self.out = _apply_spectral_norm(nn.Linear(embed_size, embed_size, bias=False))
+        self.q_linear = spectral_norm(nn.Linear(embed_size, embed_size, bias=False))
+        self.k_linear = spectral_norm(nn.Linear(embed_size, embed_size, bias=False))
+        self.v_linear = spectral_norm(nn.Linear(embed_size, embed_size, bias=False))
+        self.out = spectral_norm(nn.Linear(embed_size, embed_size, bias=False))
 
     def forward(self, Q, K, V, key_padding_mask=None, need_weights=False):
         batch_size, lq, _ = Q.shape
@@ -122,7 +106,7 @@ class Block(nn.Module):
     def __init__(self, embed_dim, num_heads, hidden, dropout, cond_dim, glu,
                  cloudnorm, critic, L2=False):
         super().__init__()
-        lin = (lambda *a, **kw: _apply_spectral_norm(nn.Linear(*a, **kw))) if critic else nn.Linear
+        lin = (lambda *a, **kw: spectral_norm(nn.Linear(*a, **kw))) if critic else nn.Linear
         self.fc0 = lin(embed_dim, hidden)
         self.fc1 = lin(hidden * 2, embed_dim)
         self.fc1_cls = lin(hidden + 1, hidden)
@@ -199,7 +183,7 @@ class Disc(nn.Module):
                  dropout=0.0, cond_dim=4, cloudnorm=False, glu=True, L2=True):
         super().__init__()
         self.avg_n = 1.0
-        self.embbed = _apply_spectral_norm(nn.Linear(n_dim, l_dim))
+        self.embbed = spectral_norm(nn.Linear(n_dim, l_dim))
         self.encoder = nn.ModuleList([
             Block(
                 embed_dim=l_dim, num_heads=heads, hidden=hidden, dropout=dropout,
@@ -207,8 +191,8 @@ class Disc(nn.Module):
             )
             for _ in range(num_layers)
         ])
-        self.out = _apply_spectral_norm(nn.Linear(l_dim, 1))
-        self.embbed_cls = _apply_spectral_norm(nn.Linear(l_dim + cond_dim, l_dim))
+        self.out = spectral_norm(nn.Linear(l_dim, 1))
+        self.embbed_cls = spectral_norm(nn.Linear(l_dim + cond_dim, l_dim))
         self.fc1 = nn.Linear(l_dim + cond_dim, hidden)
         self.fc2 = nn.Linear(hidden, l_dim)
         self.act = nn.LeakyReLU()
@@ -220,10 +204,10 @@ class Disc(nn.Module):
             ((x.sum(1) / self.avg_n).unsqueeze(1), cond), dim=-1
         )
         x_cls = self.act(self.embbed_cls(x_cls))
+        mean_field = None
         for layer in self.encoder:
             x, x_cls, _ = layer(x, x_cls, cond, mask)
+            mean_field = x_cls.clone()
             x = x * valid
-        h = self.act(self.fc1(self.act(torch.cat((x_cls, cond), dim=-1))))
-        mean_field = h
-        x_cls = self.act(self.fc2(h))
+        x_cls = self.act(self.fc2(self.act(self.fc1(self.act(torch.cat((x_cls, cond), dim=-1))))))
         return self.out(x_cls), mean_field

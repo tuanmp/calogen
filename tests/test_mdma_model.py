@@ -13,6 +13,7 @@ DISC = dict(n_dim=4, l_dim=16, hidden=32, num_layers=2, heads=4, dropout=0.0,
 def _models():
     gen = Gen(**GEN); gen.avg_n = 100.0
     disc = Disc(**DISC); disc.avg_n = 100.0
+    gen.eval(); disc.eval()  # freeze spectral-norm power-iteration buffers
     return gen, disc
 
 
@@ -25,7 +26,7 @@ def test_gen_disc_shapes():
     assert out.shape == (2, 7, 4) and torch.isfinite(out).all()
     assert (out[mask] == 0).all()
     score, mf = disc(out, mask, cond)
-    assert score.shape == (2, 1, 1) and mf.shape == (2, 1, 32)
+    assert score.shape == (2, 1, 1) and mf.shape == (2, 1, 16)
     assert torch.isfinite(score).all() and torch.isfinite(mf).all()
 
 
@@ -54,6 +55,7 @@ def test_padding_does_not_leak_gen_or_disc():
 
 def test_multihead_l2_attention_shapes_and_mask():
     attn = MultiheadL2Attention(16, 4)
+    attn.eval()  # freeze spectral-norm power-iteration buffers
     q = torch.randn(2, 1, 16)  # mean-field query length 1
     k = torch.randn(2, 5, 16)
     mask = torch.tensor([[False] * 3 + [True] * 2, [False] * 5 + [True] * 0])
