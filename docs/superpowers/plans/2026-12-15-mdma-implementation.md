@@ -997,7 +997,11 @@ trainer:
   devices: 1
   precision: 32
   max_epochs: -1
-  max_steps: 1000000
+  # Lightning 2.6 counts global_step per optimizer step. With two optimizers
+  # and gen_every=3, 3 outer steps do 4 optimizer steps (3 critic + 1
+  # generator), so 4,000,000 optimizer steps = 3,000,000 outer steps, matching
+  # the CosineWarmupScheduler max_iters=3,000,000 horizon.
+  max_steps: 4000000
   num_sanity_val_steps: 0
   val_check_interval: 10000
   logger:

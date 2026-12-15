@@ -129,7 +129,18 @@ class Block(nn.Module):
         if self.cloudnorm is not None:
             x = self.cloudnorm(x, mask)
         x_cls = self.ln(self.fc0(self.act(x_cls)))
-        x_cls, _ = self.attn(x_cls, x, x, key_padding_mask=mask, need_weights=False)
+        mask_bool = mask.to(torch.bool)
+        all_pad = mask_bool.all(dim=1)
+        if bool(all_pad.any()):
+            # A fully padded cloud has no valid key; unmask a dummy key so
+            # softmax attention is well-defined. Padded outputs are zeroed.
+            safe_mask = mask_bool.clone()
+            safe_mask[all_pad, 0] = False
+        else:
+            safe_mask = mask_bool
+        x_cls, _ = self.attn(
+            x_cls, x, x, key_padding_mask=safe_mask, need_weights=False
+        )
         x_cls = self.fc1_cls(torch.cat((x_cls, cond[..., -1:]), dim=-1))
         if self.glu:
             x_cls = self.act(
@@ -209,5 +220,9 @@ class Disc(nn.Module):
             x, x_cls, _ = layer(x, x_cls, cond, mask)
             mean_field = x_cls.clone()
             x = x * valid
+        row_valid = valid.any(dim=1, keepdim=True).to(x_cls.dtype)
+        x_cls = x_cls * row_valid
+        if mean_field is not None:
+            mean_field = mean_field * row_valid
         x_cls = self.act(self.fc2(self.act(self.fc1(self.act(torch.cat((x_cls, cond), dim=-1))))))
-        return self.out(x_cls), mean_field
+        return self.out(x_cls) * row_valid, mean_field

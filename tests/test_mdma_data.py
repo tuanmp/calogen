@@ -134,6 +134,44 @@ def test_boxcox_and_conditions_roundtrip():
     torch.testing.assert_close(cond[:, :3], base)
 
 
+def test_decode_energy_finite_for_all_lambda_branches():
+    from dataclasses import replace
+
+    z = torch.tensor([-1e4, -10.0, -1.0, 0.0, 1.0, 10.0, 1e4])
+    for lam in (0.0, 0.3, -0.2):
+        pre = md.MDMAPreprocess(replace(_stats(), boxcox_lambda=lam))
+        out = pre.decode_energy(z)
+        assert out.dtype == z.dtype
+        assert torch.isfinite(out).all(), lam
+        assert (out >= 0).all(), lam
+        assert (out <= md.MAX_DECODE_ENERGY_MEV).all(), lam
+
+
+def test_mdma_collate_zero_hit_event_padding():
+    showers = torch.zeros(2, R, PHI, Z)
+    showers[1, 2, 5, 7] = 100.0
+    pre = md.MDMAPreprocess(_stats(), jitter=False)
+    samples = pre(
+        {
+            "showers": showers,
+            "energy": torch.tensor([[1e3], [2e3]]),
+            "theta": torch.tensor([[1.5], [1.5]]),
+            "phi": torch.tensor([[0.0], [0.1]]),
+        }
+    )
+    assert samples[0]["points"].shape == (0, 4)
+    collated = md.mdma_collate([samples[0], samples[1]])
+    assert collated["points"].shape == (2, 1, 4)
+    assert collated["mask"].shape == (2, 1)
+    assert collated["mask"][0].all()
+    assert (~collated["mask"][1]).all()
+    assert (collated["points"][collated["mask"]] == 0).all()
+    empty = md.mdma_collate([samples[0], samples[0]])
+    assert empty["points"].shape == (2, 1, 4)
+    assert empty["mask"].all()
+    assert (empty["points"] == 0).all()
+
+
 def test_point_cloud_coordinates_and_roundtrip():
     showers = torch.zeros(1, R, PHI, Z)
     showers[0, 2, 5, 7] = 123.0
@@ -240,6 +278,31 @@ def test_datamodule_split_batches_and_truth_names(tmp_path):
     np.testing.assert_allclose(
         test_batch["incident_energy"].numpy().reshape(-1), e_val[:4], rtol=1e-6
     )
+
+
+def test_datamodule_predict_dataloader_uses_mdma_collate(tmp_path):
+    from calogen.data.datamodules.mdma import CaloMDMADataModule
+
+    tr = tmp_path / "train.h5"; va = tmp_path / "val.h5"
+    _make_h5(tr, n=16, seed=0); _make_h5(va, n=8, seed=5)
+    dm = CaloMDMADataModule(
+        str(tr), str(va), batch_size=4, val_frac=0.25, shuffle=False,
+        cache_mode="none", fit_n=8, fit_chunk=8, hit_count_bins=4, num_workers=0,
+        predict_batch_size=4,
+    )
+    dm.setup()
+    loaders = dm.predict_dataloader()
+    assert isinstance(loaders, list) and len(loaders) == 1
+    batch = next(iter(loaders[0]))
+    for key in ("points", "mask", "cond"):
+        assert key in batch
+    assert batch["points"].shape[0] == 4
+    assert batch["points"].shape[-1] == 4
+    assert batch["points"].ndim == 3
+    assert batch["mask"].shape == batch["points"].shape[:2]
+    assert batch["cond"].shape == (4, 4)
+    dm.predict_multiplier = 2
+    assert len(dm.predict_dataloader()) == 2
 
 
 def test_datamodule_memmap_and_bad_cache_mode(tmp_path):

@@ -80,9 +80,14 @@ class CaloMDMAModule(BaseGenerativeModule):
             score.sum(), interp, create_graph=True
         )[0]
         gnorm = (
-            ((grads ** 2).sum(-1) * valid.float()).sum(1).sqrt().clamp_min(1e-12)
+            ((grads ** 2).sum(-1) * valid.float())
+            .sum(1)
+            .clamp_min(1e-24)
+            .sqrt()
         )
-        return ((gnorm - 1) ** 2).mean()
+        penalty = (gnorm - 1) ** 2
+        has_valid = valid.any(dim=1)
+        return (penalty * has_valid.float()).sum() / has_valid.float().sum().clamp_min(1.0)
 
     def training_step(self, batch, batch_idx):
         opt_d, opt_g = self.optimizers()
@@ -159,10 +164,13 @@ class CaloMDMAModule(BaseGenerativeModule):
     def _feature_w1(self, real, fake, mask):
         valid = ~mask
         w1s = []
-        for d in range(4):
+        for d in range(real.shape[-1]):
             a = real[..., d][valid]
             b = fake[..., d][valid]
-            w1s.append((torch.sort(a).values - torch.sort(b).values).abs().mean())
+            if a.numel() == 0:
+                w1s.append(real.new_zeros(()))
+            else:
+                w1s.append((torch.sort(a).values - torch.sort(b).values).abs().mean())
         return w1s
 
     def validation_step(self, batch, batch_idx):
@@ -194,6 +202,7 @@ class CaloMDMAModule(BaseGenerativeModule):
         if cond.ndim == 2:
             cond = cond.unsqueeze(1)
         device = next(self.gen_net.parameters()).device
+        mask = mask.to(device)
         z = torch.randn(
             mask.shape[0],
             mask.shape[1],
@@ -203,8 +212,8 @@ class CaloMDMAModule(BaseGenerativeModule):
         )
         z[mask] = 0
         return self.gen_net(
-            z.to(next(self.gen_net.parameters()).device),
-            mask.to(device),
+            z.to(device),
+            mask,
             cond.to(device),
         )
 

@@ -168,3 +168,19 @@ class CaloMDMADataModule(BaseDataModule, MemmapMixin):
                 collate_fn=mdma_collate,
             ),
         )
+
+    def predict_dataloader(self):
+        assert self._test_dataset is not None, (
+            "Call setup('predict') before requesting predict_dataloader"
+        )
+        return [
+            DataLoader(
+                self._test_dataset,
+                **self._dl_kwargs(
+                    shuffle=False,
+                    batch_size=self.predict_batch_size,
+                    collate_fn=mdma_collate,
+                ),
+            )
+            for _ in range(self.predict_multiplier)
+        ]

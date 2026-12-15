@@ -53,6 +53,31 @@ def test_padding_does_not_leak_gen_or_disc():
     assert torch.isfinite(s1).all() and torch.isfinite(m1).all()
 
 
+def test_all_padded_row_finite_and_zeroed():
+    gen, disc = _models()
+    torch.manual_seed(0)
+    x = torch.randn(2, 5, 4)
+    mask = torch.tensor([[True] * 5, [False] * 3 + [True] * 2])
+    x[mask] = 0.0
+    cond = torch.randn(2, 1, 4)
+    out = gen(x, mask, cond)
+    assert torch.isfinite(out).all()
+    assert (out[0] == 0).all() and (out[mask] == 0).all()
+    score, mf = disc(out, mask, cond)
+    assert torch.isfinite(score).all() and torch.isfinite(mf).all()
+    assert (score[0] == 0).all() and (mf[0] == 0).all()
+    disc_std = Disc(**{**DISC, "L2": False})
+    disc_std.avg_n = 100.0
+    disc_std.eval()
+    s2, m2 = disc_std(out, mask, cond)
+    assert torch.isfinite(s2).all() and torch.isfinite(m2).all()
+    assert (s2[0] == 0).all() and (m2[0] == 0).all()
+    module = _module()
+    mask_all = torch.ones(2, 5, dtype=torch.bool)
+    pts = module.sample_points(mask_all, torch.randn(2, 4))
+    assert torch.isfinite(pts).all() and (pts == 0).all()
+
+
 def test_multihead_l2_attention_shapes_and_mask():
     attn = MultiheadL2Attention(16, 4)
     attn.eval()  # freeze spectral-norm power-iteration buffers
@@ -146,6 +171,65 @@ def test_sample_points_shape_masked_and_reproducible():
     assert not a.requires_grad
     assert (a[mask] == 0).all()
     torch.testing.assert_close(a, b)
+
+
+def test_gradient_penalty_and_feature_w1_all_padded():
+    module = _module()
+    torch.manual_seed(1)
+    batch = {
+        "points": torch.randn(2, 5, 4),
+        "mask": torch.tensor([[True] * 5, [False] * 3 + [True] * 2]),
+        "cond": torch.randn(2, 4),
+    }
+    real, mask, cond = module._unpack(batch)
+    with torch.no_grad():
+        for _ in range(5):
+            module.dis_net(real, mask, cond)
+    module.dis_net.eval()
+    fake = real + 0.1 * torch.randn_like(real)
+    gp = module._gradient_penalty(real, fake, mask, cond)
+    assert torch.isfinite(gp)
+    gp.backward()
+    assert all(
+        torch.isfinite(p.grad).all()
+        for p in module.dis_net.parameters()
+        if p.grad is not None
+    )
+    module.dis_net.zero_grad()
+    mask_all = torch.ones(2, 5, dtype=torch.bool)
+    real_p = real.detach().clone()
+    real_p[mask_all] = 0
+    fake_p = fake.detach().clone()
+    fake_p[mask_all] = 0
+    gp0 = module._gradient_penalty(real_p, fake_p, mask_all, cond)
+    assert torch.isfinite(gp0) and float(gp0.detach()) == 0.0
+    w1s = module._feature_w1(real_p, fake_p, mask_all)
+    assert len(w1s) == 4
+    assert all(torch.isfinite(w).all() for w in w1s)
+    assert all(float(w) == 0.0 for w in w1s)
+
+
+class _ZeroHitDS(_BatchDS):
+    def __init__(self, n=8, len_pts=5):
+        super().__init__(n, len_pts)
+        self.mask[0, :] = True
+        self.points[0] = 0.0
+
+
+def test_trainer_zero_hit_batch_finite():
+    module = _module()
+    loader = DataLoader(_ZeroHitDS(8, 5), batch_size=4)
+    trainer = L.Trainer(
+        max_steps=2, logger=False, enable_checkpointing=False,
+        enable_progress_bar=False, enable_model_summary=False,
+        accelerator="cpu",
+    )
+    trainer.fit(module, train_dataloaders=loader)
+    d_loss = trainer.callback_metrics.get("train_d_loss")
+    assert d_loss is not None and torch.isfinite(d_loss)
+    metrics = trainer.validate(module, dataloaders=loader, verbose=False)
+    assert "val_loss" in metrics[0]
+    assert torch.isfinite(torch.tensor(metrics[0]["val_loss"]))
 
 
 def test_trainer_two_steps_and_validation():

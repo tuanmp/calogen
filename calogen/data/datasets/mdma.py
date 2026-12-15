@@ -33,6 +33,7 @@ CONDITION_KEYS = ("incident_theta", "incident_phi")
 THRESHOLD_MEV = 0.015
 HIT_COUNT_BINS = 40
 FIT_VERSION = 1
+MAX_DECODE_ENERGY_MEV = 1.0e9
 
 _STATS_KEYS = frozenset(
     {
@@ -505,12 +506,26 @@ class MDMAPreprocess:
             raise TypeError("decode_energy expects a torch.Tensor")
         dtype = z.dtype if z.is_floating_point() else torch.float32
         val = z.to(dtype=torch.float64) * self._scale + self._mean
-        if abs(self._lam) < 1e-8:
-            e = torch.exp(val)
+        lam = self._lam
+        cap = MAX_DECODE_ENERGY_MEV
+        if abs(lam) < 1e-8:
+            e = torch.exp(val.clamp(max=math.log(cap)))
+        elif lam > 0.0:
+            base = val * lam + 1.0
+            e = torch.where(
+                base > 0.0,
+                base.clamp_min(0.0).pow(1.0 / lam),
+                torch.zeros_like(base),
+            )
         else:
-            base = (val * self._lam + 1.0).clamp_min(1e-12)
-            e = base.pow(1.0 / self._lam)
-        return e.clamp_min(0.0).to(dtype=dtype)
+            base = val * lam + 1.0
+            e = torch.where(
+                base > 0.0,
+                base.clamp_min(1e-12).pow(1.0 / lam),
+                torch.full_like(base, cap),
+            )
+        e = torch.nan_to_num(e, nan=0.0, posinf=cap, neginf=0.0)
+        return e.clamp(0.0, cap).to(dtype=dtype)
 
     # -- conditions -------------------------------------------------------
 
@@ -684,7 +699,7 @@ def mdma_collate(samples: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tens
     lengths = torch.tensor(
         [int(s["points"].shape[0]) for s in samples], dtype=torch.long
     )
-    n_max = int(lengths.max()) if len(samples) else 0
+    n_max = max(1, int(lengths.max()))
     device = samples[0]["points"].device
     dtype = samples[0]["points"].dtype if samples[0]["points"].is_floating_point() else torch.float32
     points = torch.zeros((len(samples), n_max, 4), dtype=dtype, device=device)
