@@ -22,6 +22,7 @@ import torch
 from torch.utils.data import Dataset
 
 from vit4hep.experiments.lemurs.transforms import (
+    LEMURSCutValues,
     LEMURSExclusiveLogitTransform,
     LEMURSGlobalStandardizeFromFile,
     LEMURSNormalizeByElayer,
@@ -283,6 +284,12 @@ class CaloDREAMPreprocess:
             if stage == "shape"
             else _u_standardizer(stats.mean_u, stats.std_u)
         )
+        # Kept as tensors so `u_to_shape_space` is a plain affine.
+        self._u_mean = torch.as_tensor(np.asarray(stats.mean_u), dtype=self.dtype)
+        self._u_std = torch.as_tensor(np.asarray(stats.std_u), dtype=self.dtype)
+        self._g_mean = torch.as_tensor(float(stats.mean), dtype=self.dtype)
+        self._g_std = torch.as_tensor(float(stats.std), dtype=self.dtype)
+        self._u0_cut = LEMURSCutValues(cut=1.0e-7)
 
     def __call__(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         data = {
@@ -324,6 +331,47 @@ class CaloDREAMPreprocess:
             dim=1,
         )
         return {"x": data["showers"], "c": conditions}
+
+    # -- inverse direction (sampling) -------------------------------------
+    def u_to_shape_space(self, u_energy: torch.Tensor) -> torch.Tensor:
+        """Re-express the energy net's ``u`` in the shape-net condition frame.
+
+        Both encodings are affine in the same ``logit(u)``, so this is exact:
+
+            u_shape = (u_energy * std_u + mean_u - mean_g) / std_g
+        """
+        u = u_energy.float()
+        u_std = self._u_std.to(u)
+        u_mean = self._u_mean.to(u)
+        g_mean = self._g_mean.to(u)
+        g_std = self._g_std.to(u)
+        return (u * u_std + u_mean - g_mean) / g_std
+
+    def inverse_x(
+        self, x_enc: torch.Tensor, u_shape: torch.Tensor, energy: torch.Tensor
+    ) -> torch.Tensor:
+        """Invert the shape pipeline: encoded showers -> physical MeV.
+
+        ``x_enc`` and ``u_shape`` are in the shape encoding (the model's output
+        and its 45 condition columns); ``energy`` is incident energy in MeV.
+        """
+        if self.stage != "shape":
+            raise ValueError("inverse_x requires stage='shape'")
+        data = {
+            "showers": x_enc.clone(),
+            "extra_dims": u_shape.float().clone(),
+            "incident_energy": energy.float(),
+        }
+        data = self._standardize(data, rev=True)
+        data = self._logit(data, rev=True)
+        data = self._u0_cut(data, rev=True)
+        data = self._normalize(data, rev=True)
+        return data["showers"]
+
+    def u0_outside(self, u_shape: torch.Tensor) -> int:
+        """Count rows whose first ratio is outside [0, 1] (no clamping)."""
+        z0 = u_shape[:, 0] * self._g_std.to(u_shape) + self._g_mean.to(u_shape)
+        return int(((z0 < -LOGIT_FLOOR) | (z0 > LOGIT_FLOOR)).sum())
 
 
 # ── dataset ─────────────────────────────────────────────────────────────
@@ -367,10 +415,10 @@ class CaloDREAMDataset(Dataset):
 
     def __getitems__(self, indices):
         idx = np.asarray(indices, dtype=np.int64)
-        x, c = self._get_batch(idx)
-        return [{"x": x[i], "c": c[i]} for i in range(idx.size)]
+        batch = self._get_batch(idx)
+        return [{key: value[i] for key, value in batch.items()} for i in range(idx.size)]
 
-    def _get_batch(self, local: np.ndarray):
+    def _get_batch(self, local: np.ndarray) -> dict[str, torch.Tensor]:
         rows = self.source.read_rows(
             source_indices(self.source, self.indices, local),
             condition_keys=self.condition_keys,
@@ -397,4 +445,15 @@ class CaloDREAMDataset(Dataset):
                 "phi": torch.from_numpy(np.ascontiguousarray(conditions[:, 1:2])),
             }
         )
-        return out["x"], out["c"]
+
+        # Ship the raw conditions under the truth file's own dataset names, so
+        # downstream code (sampling, writing) never has to unpack or re-derive
+        # them. Same rows, same order, same units as the source.
+        truth_format = self.source.truth_format
+        batch = {"x": out["x"], "c": out["c"]}
+        batch[truth_format.energy_key] = energy.clone()
+        for i, key in enumerate(self.condition_keys):
+            batch[key] = torch.from_numpy(
+                np.ascontiguousarray(conditions[:, i:i + 1])
+            ).clone()
+        return batch
