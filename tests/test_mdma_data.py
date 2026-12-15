@@ -111,3 +111,107 @@ def test_fit_stats_and_cached_load(h5_source, tmp_path):
     (cache / f"mdma_stats_{key}.npz").write_bytes(b"corrupt")
     with pytest.raises(ValueError, match="corrupt"):
         md.load_or_fit_stats(source, idx, cache_dir=str(cache), n_bins=4)
+
+
+import torch
+
+
+def test_boxcox_and_conditions_roundtrip():
+    stats = _stats()
+    pre = md.MDMAPreprocess(stats)
+    x = torch.tensor([100.0, 1000.0, 1e4], dtype=torch.float32)
+    torch.testing.assert_close(pre.decode_energy(pre.encode_energy(x)), x, rtol=1e-4, atol=1e-3)
+    e = torch.tensor([[1000.0], [1e5]])
+    th = torch.tensor([[1.5707964], [1.5707964]])
+    ph = torch.tensor([[0.0], [3.1415927]])
+    base = pre.encode_conditions(e, th, ph)
+    assert base.shape == (2, 3)
+    torch.testing.assert_close(base[:, 0], torch.log(e.reshape(-1)) - 10.0)
+    torch.testing.assert_close(base[:, 1], torch.zeros(2), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(base[:, 2], torch.tensor([0.0, 1.0]), rtol=1e-5, atol=1e-5)
+    cond = pre.cond_vector(e, th, ph, torch.tensor([100, 25]))
+    torch.testing.assert_close(cond[:, 3], torch.tensor([2.0, 0.5]), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(cond[:, :3], base)
+
+
+def test_point_cloud_coordinates_and_roundtrip():
+    showers = torch.zeros(1, R, PHI, Z)
+    showers[0, 2, 5, 7] = 123.0
+    showers[0, 8, 15, 44] = 456.0
+    pre = md.MDMAPreprocess(_stats(), jitter=False)
+    pcs = pre.to_point_cloud(showers)
+    assert len(pcs) == 1 and pcs[0].shape == (2, 4)
+    z_bin = torch.floor(pcs[0][:, 1] * Z).long()
+    a_bin = torch.floor(pcs[0][:, 2] * PHI).long()
+    r_bin = torch.floor(pcs[0][:, 3] * R).long()
+    assert sorted(zip(r_bin.tolist(), a_bin.tolist(), z_bin.tolist())) == [(2, 5, 7), (8, 15, 44)]
+    rec = pre.points_to_showers(pcs[0].unsqueeze(0))
+    torch.testing.assert_close(rec[0, 2, 5, 7], showers[0, 2, 5, 7], rtol=1e-4, atol=1e-2)
+    torch.testing.assert_close(rec[0, 8, 15, 44], showers[0, 8, 15, 44], rtol=1e-4, atol=1e-2)
+    assert int((rec > 0).sum()) == 2
+    # masked points are ignored and colliding cells sum
+    pts = torch.zeros(1, 3, 4)
+    pts[0, :2, 1:] = torch.tensor([7.5 / Z, 5.5 / PHI, 2.5 / R])
+    pts[0, :2, 0] = pre.encode_energy(torch.tensor([100.0, 50.0]))
+    pts[0, 2] = 1e6
+    mask = torch.tensor([[False, False, True]])
+    rec2 = pre.points_to_showers(pts, mask)
+    torch.testing.assert_close(rec2[0, 2, 5, 7], torch.tensor(150.0, dtype=torch.float32), rtol=1e-4, atol=1e-2)
+    # decoded energy never NaN on wild model outputs
+    wild = torch.tensor([[[-1e4, -2.0, 3.0, 9.0], [1e4, 2.0, -3.0, -9.0]]])
+    assert torch.isfinite(pre.points_to_showers(wild)).all()
+
+
+def test_dequantization_uses_neighbour_count_linear_density():
+    from dataclasses import replace
+
+    counts = np.full(Z, 10, dtype=np.int64)
+    counts[0], counts[1] = 1, 9  # pdf ∝ 1 + 8u -> analytic mean 19/30
+    stats = replace(_stats(), z_counts=counts)
+    torch.manual_seed(0)
+    sh = torch.zeros(400, R, PHI, Z)
+    sh[:, 0, 0, 0] = 5.0  # one hit per event in z bin 0, alpha bin 0, r bin 0
+    pre = md.MDMAPreprocess(stats, jitter=True)
+    pcs = pre.to_point_cloud(sh)
+    z_off = torch.stack([p[0, 1] for p in pcs]) * Z
+    a_off = torch.stack([p[0, 2] for p in pcs]) * PHI
+    r_off = torch.stack([p[0, 3] for p in pcs]) * R
+    assert (z_off >= 0).all() and (z_off < 1).all()
+    assert float(z_off.mean()) == pytest.approx(19.0 / 30.0, abs=0.04)
+    assert float(a_off.mean()) == pytest.approx(0.5, abs=0.04)  # alpha uniform
+    assert float(r_off.mean()) == pytest.approx(0.5, abs=0.04)  # flat counts
+
+
+def test_preprocess_batch_collate_and_dataset_keys(h5_source):
+    source, showers, energy, theta, phi = h5_source
+    stats = md.fit_stats(source, np.arange(len(showers)), n_bins=4)
+    pre = md.MDMAPreprocess(stats, jitter=False)
+    batch = {
+        "showers": torch.from_numpy(showers).clone(),
+        "energy": torch.from_numpy(energy).reshape(-1, 1).clone(),
+        "theta": torch.from_numpy(theta).reshape(-1, 1).clone(),
+        "phi": torch.from_numpy(phi).reshape(-1, 1).clone(),
+    }
+    samples = pre(batch)
+    assert len(samples) == len(showers)
+    for s in samples:
+        assert set(s) == {"points", "cond", "hit_count", "energy", "theta", "phi"}
+        assert s["points"].shape == (int(s["hit_count"]), 4)
+        assert s["cond"].shape == (4,)
+        assert float(s["cond"][3]) == pytest.approx(int(s["hit_count"]) / stats.avg_hit_count)
+    collated = md.mdma_collate(samples)
+    max_n = int(max(int(s["hit_count"]) for s in samples))
+    assert collated["points"].shape == (len(samples), max_n, 4)
+    assert collated["mask"].shape == (len(samples), max_n) and collated["mask"].dtype == torch.bool
+    assert (~collated["mask"]).sum(1).tolist() == [int(s["hit_count"]) for s in samples]
+    assert (collated["points"][collated["mask"]] == 0).all()
+    ds = md.CaloMDMADataset(source, np.arange(len(showers)), pre)
+    items = ds.__getitems__([0, 1])
+    for key in ("points", "cond", "hit_count", "incident_energy", "incident_theta", "incident_phi"):
+        assert key in items[0]
+    assert float(items[0]["incident_energy"]) == pytest.approx(float(energy[0]), rel=1e-6)
+    assert float(items[0]["incident_theta"]) == pytest.approx(float(theta[0]), rel=1e-6)
+    out = md.mdma_collate(items)
+    assert out["incident_energy"].shape == (2, 1)
+    with pytest.raises(ValueError, match="condition_keys"):
+        md.CaloMDMADataset(source, np.arange(len(showers)), pre, condition_keys=("incident_phi", "incident_theta"))

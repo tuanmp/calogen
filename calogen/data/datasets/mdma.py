@@ -19,8 +19,14 @@ import json
 import os
 from dataclasses import dataclass
 
+import math
+
 import numpy as np
+import torch
 from sklearn.preprocessing import PowerTransformer
+from torch.utils.data import Dataset
+
+from .calodream import source_indices
 
 GRID = (9, 16, 45)
 CONDITION_KEYS = ("incident_theta", "incident_phi")
@@ -433,3 +439,331 @@ def load_or_fit_stats(
     )
     stats.save(path)
     return stats
+
+
+# ── preprocessing ───────────────────────────────────────────────────────
+
+
+def _dq_linear(
+    q: torch.Tensor, bins: torch.Tensor, counts: torch.Tensor
+) -> torch.Tensor:
+    """Invert the publication's linear-density de-quantization CDF.
+
+    For bin ``k`` with training occupancy ``n_k`` and neighbour ``n_{k+1}``
+    (the last bin reuses ``n_k``), the density is
+    ``p(u) ∝ n_k + (n_{k+1} - n_k) u`` on ``u ∈ [0, 1)``.
+    """
+    counts = counts.to(dtype=torch.float64, device=q.device)
+    idx = bins.long()
+    n_k = counts[idx]
+    n_next = counts[(idx + 1).clamp_max(counts.numel() - 1)]
+    delta = n_next - n_k
+    mean = 0.5 * (n_k + n_next)
+    flat = delta.abs() < 1e-12
+    denom = torch.where(flat, torch.ones_like(delta), delta)
+    radicand = (n_k * n_k + 2.0 * delta * q * mean).clamp_min(0.0)
+    u = (-n_k + torch.sqrt(radicand)) / denom
+    return torch.where(flat, q, u).clamp(0.0, 1.0)
+
+
+class MDMAPreprocess:
+    """MDMA pure point-cloud preprocessing and inverse decoding.
+
+    Feature order is ``[E_enc, z_norm, alpha_norm, r_norm]`` on the LEMURS
+    ``(R, Phi, Z) = (9, 16, 45)`` grid.
+    """
+
+    def __init__(
+        self,
+        stats: MDMAStats,
+        threshold_mev: float = THRESHOLD_MEV,
+        jitter: bool = True,
+    ) -> None:
+        self.stats = stats
+        self.threshold_mev = float(threshold_mev)
+        self.jitter = bool(jitter)
+        self._lam = float(stats.boxcox_lambda)
+        self._mean = float(stats.energy_mean)
+        self._scale = float(stats.energy_scale)
+
+    # -- energy Box-Cox ---------------------------------------------------
+
+    def encode_energy(self, e: torch.Tensor) -> torch.Tensor:
+        if not isinstance(e, torch.Tensor):
+            raise TypeError("encode_energy expects a torch.Tensor")
+        dtype = e.dtype if e.is_floating_point() else torch.float32
+        x = e.to(dtype=torch.float64)
+        if abs(self._lam) < 1e-8:
+            bc = torch.log(x)
+        else:
+            bc = (x.pow(self._lam) - 1.0) / self._lam
+        z = (bc - self._mean) / self._scale
+        return z.to(dtype=dtype)
+
+    def decode_energy(self, z: torch.Tensor) -> torch.Tensor:
+        if not isinstance(z, torch.Tensor):
+            raise TypeError("decode_energy expects a torch.Tensor")
+        dtype = z.dtype if z.is_floating_point() else torch.float32
+        val = z.to(dtype=torch.float64) * self._scale + self._mean
+        if abs(self._lam) < 1e-8:
+            e = torch.exp(val)
+        else:
+            base = (val * self._lam + 1.0).clamp_min(1e-12)
+            e = base.pow(1.0 / self._lam)
+        return e.clamp_min(0.0).to(dtype=dtype)
+
+    # -- conditions -------------------------------------------------------
+
+    def encode_conditions(
+        self,
+        energy: torch.Tensor,
+        theta: torch.Tensor,
+        phi: torch.Tensor,
+    ) -> torch.Tensor:
+        e = energy.reshape(-1).to(dtype=torch.float32)
+        th = theta.reshape(-1).to(dtype=torch.float32)
+        ph = phi.reshape(-1).to(dtype=torch.float32)
+        if not (e.numel() == th.numel() == ph.numel()):
+            raise ValueError("energy/theta/phi must have the same batch size")
+        return torch.stack(
+            [
+                torch.log(e) - 10.0,
+                (th - math.pi / 2.0) / 0.5,
+                ph / math.pi,
+            ],
+            dim=1,
+        ).float()
+
+    def cond_vector(
+        self,
+        energy: torch.Tensor,
+        theta: torch.Tensor,
+        phi: torch.Tensor,
+        hit_count: torch.Tensor,
+    ) -> torch.Tensor:
+        base = self.encode_conditions(energy, theta, phi)
+        n = hit_count.reshape(-1).to(dtype=torch.float32, device=base.device)
+        if n.numel() != base.shape[0]:
+            raise ValueError("hit_count batch size mismatch")
+        return torch.cat(
+            [base, (n / float(self.stats.avg_hit_count)).reshape(-1, 1)], dim=1
+        )
+
+    # -- point cloud ------------------------------------------------------
+
+    def to_point_cloud(self, showers: torch.Tensor) -> list[torch.Tensor]:
+        if not isinstance(showers, torch.Tensor) or showers.ndim != 4:
+            raise ValueError("showers must be a 4-D torch.Tensor (B, R, Phi, Z)")
+        if tuple(showers.shape[1:]) != GRID:
+            raise ValueError(
+                f"showers must have grid {GRID}, got {tuple(showers.shape[1:])}"
+            )
+        device = showers.device
+        z_counts = torch.as_tensor(self.stats.z_counts, dtype=torch.int64, device=device)
+        r_counts = torch.as_tensor(self.stats.r_counts, dtype=torch.int64, device=device)
+
+        out: list[torch.Tensor] = []
+        for i in range(showers.shape[0]):
+            event = showers[i]
+            idx = torch.nonzero(event > self.threshold_mev, as_tuple=False)
+            n = int(idx.shape[0])
+            if n == 0:
+                out.append(torch.zeros((0, 4), dtype=torch.float32, device=device))
+                continue
+            # idx columns are (r, phi_bin, z) for the LEMURS layout.
+            r_bin = idx[:, 0]
+            a_bin = idx[:, 1]
+            z_bin = idx[:, 2]
+            if self.jitter:
+                q_z = torch.rand(n, dtype=torch.float64, device=device)
+                q_a = torch.rand(n, dtype=torch.float64, device=device)
+                q_r = torch.rand(n, dtype=torch.float64, device=device)
+                u_z = _dq_linear(q_z, z_bin, z_counts)
+                u_a = q_a  # alpha is kept uniform (upstream `if i != 1`)
+                u_r = _dq_linear(q_r, r_bin, r_counts)
+            else:
+                u_z = torch.full((n,), 0.5, dtype=torch.float64, device=device)
+                u_a = torch.full((n,), 0.5, dtype=torch.float64, device=device)
+                u_r = torch.full((n,), 0.5, dtype=torch.float64, device=device)
+
+            e_vals = event[r_bin, a_bin, z_bin]
+            e_enc = self.encode_energy(e_vals).to(torch.float64)
+            z_norm = (z_bin.to(torch.float64) + u_z) / float(GRID[2])
+            a_norm = (a_bin.to(torch.float64) + u_a) / float(GRID[1])
+            r_norm = (r_bin.to(torch.float64) + u_r) / float(GRID[0])
+            pts = torch.stack([e_enc, z_norm, a_norm, r_norm], dim=1)
+            out.append(pts.to(dtype=torch.float32))
+        return out
+
+    def points_to_showers(
+        self, points: torch.Tensor, mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if not isinstance(points, torch.Tensor) or points.ndim != 3:
+            raise ValueError("points must have shape (B, N, 4)")
+        if points.shape[-1] != 4:
+            raise ValueError(f"points last dim must be 4, got {points.shape[-1]}")
+        batch, n_points, _ = points.shape
+        device = points.device
+        if mask is None:
+            valid = torch.ones((batch, n_points), dtype=torch.bool, device=device)
+        else:
+            if not isinstance(mask, torch.Tensor) or mask.shape != (batch, n_points):
+                raise ValueError(
+                    f"mask must have shape {(batch, n_points)}, "
+                    f"got {tuple(mask.shape) if isinstance(mask, torch.Tensor) else type(mask)}"
+                )
+            valid = ~mask.to(dtype=torch.bool, device=device)
+
+        energy = self.decode_energy(points[..., 0]).clamp_min(0.0)
+        energy = torch.where(valid, energy, torch.zeros_like(energy)).to(torch.float32)
+
+        z_norm = points[..., 1].clamp(0.0, 1.0)
+        a_norm = points[..., 2].clamp(0.0, 1.0)
+        r_norm = points[..., 3].clamp(0.0, 1.0)
+        z_bin = torch.floor(z_norm * GRID[2]).long().clamp(0, GRID[2] - 1)
+        a_bin = torch.floor(a_norm * GRID[1]).long().clamp(0, GRID[1] - 1)
+        r_bin = torch.floor(r_norm * GRID[0]).long().clamp(0, GRID[0] - 1)
+        flat = r_bin * (GRID[1] * GRID[2]) + a_bin * GRID[2] + z_bin
+
+        grid = torch.zeros(
+            (batch, GRID[0] * GRID[1] * GRID[2]), dtype=torch.float32, device=device
+        )
+        grid.scatter_add_(1, flat, energy)
+        return grid.reshape(batch, *GRID).to(torch.float32)
+
+    # -- batch interface --------------------------------------------------
+
+    def __call__(self, batch: dict[str, torch.Tensor]) -> list[dict[str, torch.Tensor]]:
+        if not isinstance(batch, dict):
+            raise ValueError("batch must be a dict")
+        for key in ("showers", "energy", "theta", "phi"):
+            if key not in batch:
+                raise ValueError(f"batch is missing {key!r}")
+            if not isinstance(batch[key], torch.Tensor):
+                raise ValueError(f"batch[{key!r}] must be a torch.Tensor")
+        showers = batch["showers"]
+        if showers.ndim != 4 or tuple(showers.shape[1:]) != GRID:
+            raise ValueError(
+                f"showers must have shape (B, {GRID}), got {tuple(showers.shape)}"
+            )
+        b = int(showers.shape[0])
+        flat: dict[str, torch.Tensor] = {}
+        for key in ("energy", "theta", "phi"):
+            value = batch[key].reshape(-1)
+            if value.numel() != b:
+                raise ValueError(
+                    f"{key} must have batch size {b}, got {value.numel()}"
+                )
+            flat[key] = value
+
+        pcs = self.to_point_cloud(showers)
+        hit_counts = torch.tensor(
+            [int(p.shape[0]) for p in pcs], dtype=torch.long, device=showers.device
+        )
+        conds = self.cond_vector(
+            flat["energy"], flat["theta"], flat["phi"], hit_counts
+        )
+        samples: list[dict[str, torch.Tensor]] = []
+        for i in range(b):
+            samples.append(
+                {
+                    "points": pcs[i],
+                    "cond": conds[i],
+                    "hit_count": hit_counts[i],
+                    "energy": flat["energy"][i:i + 1].clone(),
+                    "theta": flat["theta"][i:i + 1].clone(),
+                    "phi": flat["phi"][i:i + 1].clone(),
+                }
+            )
+        return samples
+
+
+def mdma_collate(samples: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
+    if len(samples) == 0:
+        raise ValueError("mdma_collate: empty batch")
+    lengths = torch.tensor(
+        [int(s["points"].shape[0]) for s in samples], dtype=torch.long
+    )
+    n_max = int(lengths.max()) if len(samples) else 0
+    device = samples[0]["points"].device
+    dtype = samples[0]["points"].dtype if samples[0]["points"].is_floating_point() else torch.float32
+    points = torch.zeros((len(samples), n_max, 4), dtype=dtype, device=device)
+    for i, sample in enumerate(samples):
+        n = int(sample["points"].shape[0])
+        if n:
+            points[i, :n] = sample["points"]
+    mask = torch.arange(n_max, device=device).unsqueeze(0) >= lengths.to(device).unsqueeze(1)
+    out: dict[str, torch.Tensor] = {
+        "points": points,
+        "mask": mask.to(torch.bool),
+        "cond": torch.stack([s["cond"] for s in samples]),
+        "hit_count": torch.stack([s["hit_count"] for s in samples]),
+    }
+    for key in samples[0]:
+        if key in ("points", "mask", "cond", "hit_count"):
+            continue
+        out[key] = torch.stack([s[key] for s in samples])
+    return out
+
+
+# ── dataset ─────────────────────────────────────────────────────────────
+
+
+class CaloMDMADataset(Dataset):
+    """LEMURS source + fitted stats -> MDMA point-cloud samples."""
+
+    def __init__(
+        self,
+        source,
+        indices,
+        preprocess: MDMAPreprocess,
+        condition_keys=CONDITION_KEYS,
+    ) -> None:
+        self.source = source
+        self.indices = np.asarray(indices, dtype=np.int64)
+        self.preprocess = preprocess
+        self.condition_keys = list(condition_keys)
+        if self.condition_keys != list(CONDITION_KEYS):
+            raise ValueError(
+                f"CaloMDMADataset requires condition_keys {list(CONDITION_KEYS)}, "
+                f"got {self.condition_keys}"
+            )
+
+    def __len__(self) -> int:
+        return int(self.indices.size)
+
+    def __getitem__(self, index: int):
+        return self.__getitems__([index])[0]
+
+    def __getitems__(self, indices):
+        local = np.asarray(indices, dtype=np.int64)
+        return self._get_batch(local)
+
+    def _get_batch(self, local: np.ndarray) -> list[dict[str, torch.Tensor]]:
+        rows = self.source.read_rows(
+            source_indices(self.source, self.indices, local),
+            condition_keys=self.condition_keys,
+        )
+        showers = torch.from_numpy(
+            np.ascontiguousarray(rows["showers"], dtype=np.float32)
+        ).clone()
+        energy = torch.from_numpy(
+            np.asarray(rows["energies"], dtype=np.float32)
+        ).reshape(-1, 1).clone()
+        conditions = np.asarray(rows["conditions"], dtype=np.float32)
+        if conditions.ndim != 2 or conditions.shape[1] != len(CONDITION_KEYS):
+            raise ValueError(
+                f"expected {len(CONDITION_KEYS)} conditions, got shape {conditions.shape}"
+            )
+        theta = torch.from_numpy(np.ascontiguousarray(conditions[:, 0:1])).clone()
+        phi = torch.from_numpy(np.ascontiguousarray(conditions[:, 1:2])).clone()
+
+        samples = self.preprocess(
+            {"showers": showers, "energy": energy, "theta": theta, "phi": phi}
+        )
+        truth_format = self.source.truth_format
+        for sample in samples:
+            sample[truth_format.energy_key] = sample.pop("energy")
+            sample[self.condition_keys[0]] = sample.pop("theta")
+            sample[self.condition_keys[1]] = sample.pop("phi")
+        return samples
