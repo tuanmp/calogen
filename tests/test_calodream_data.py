@@ -304,3 +304,49 @@ def test_datamodule_rejects_bad_stage(tmp_path):
     p = _h5(tmp_path)
     with pytest.raises(ValueError, match="stage"):
         CaloDREAMDataModule(str(p), str(p), batch_size=2, stage="nope")
+
+
+# ── Task 0/1: raw keys + sampling direction ─────────────────────────────
+
+def test_batch_ships_truth_format_keys(h5_source):
+    source, showers, energy = h5_source
+    idx = np.arange(len(showers))
+    stats = cd.fit_stats(source, idx)
+    ds = cd.CaloDREAMDataset(source, idx, cd.CaloDREAMPreprocess("shape", stats))
+    out = ds.__getitems__([0, 1])
+    for key in ("x", "c", "incident_energy", "incident_theta", "incident_phi"):
+        assert key in out[0], key
+    rows = source.read_rows(np.array([0, 1]), condition_keys=list(cd.CONDITION_KEYS))
+    assert out[0]["incident_energy"].item() == pytest.approx(float(energy[0]), rel=1e-6)
+    assert out[0]["incident_theta"].item() == pytest.approx(float(rows["conditions"][0, 0]), rel=1e-6)
+    assert out[0]["incident_phi"].item() == pytest.approx(float(rows["conditions"][0, 1]), rel=1e-6)
+
+
+def test_u_to_shape_space_matches_direct(h5_source):
+    source, showers, energy = h5_source
+    stats = cd.fit_stats(source, np.arange(len(showers)))
+    batch = _batch(showers, energy)
+    u_energy = cd.CaloDREAMPreprocess("energy", stats)(batch)["x"]
+    u_shape = cd.CaloDREAMPreprocess("shape", stats)(batch)["c"][:, :Z]
+    pred = cd.CaloDREAMPreprocess("shape", stats).u_to_shape_space(u_energy)
+    np.testing.assert_allclose(pred.numpy(), u_shape.numpy(), rtol=1e-5, atol=1e-5)
+
+
+def test_inverse_x_roundtrip(h5_source):
+    source, showers, energy = h5_source
+    pre = cd.CaloDREAMPreprocess("shape", cd.fit_stats(source, np.arange(len(showers))))
+    batch = _batch(showers, energy)
+    fwd = pre(batch)
+    rec = pre.inverse_x(fwd["x"], fwd["c"][:, :Z], batch["energy"])
+    assert rec.shape == showers.shape
+    np.testing.assert_allclose(rec.numpy(), showers, atol=1e-2, rtol=0)
+
+
+def test_u0_outside_counts(h5_source):
+    source, showers, _ = h5_source
+    stats = cd.fit_stats(source, np.arange(len(showers)))
+    pre = cd.CaloDREAMPreprocess("shape", stats)
+    u = torch.zeros(4, Z)
+    u[0, 0] = (-stats.mean - cd.LOGIT_FLOOR - 1.0) / stats.std
+    u[1, 0] = (cd.LOGIT_FLOOR - stats.mean + 1.0) / stats.std
+    assert pre.u0_outside(u) == 2

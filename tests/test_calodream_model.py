@@ -105,6 +105,17 @@ def test_bad_stage_raises():
         CaloDREAMModule(stage="nope", net_params=ENERGY_NET, shape=[45])
 
 
+def test_unpack_ignores_extra_batch_keys():
+    module = CaloDREAMModule(stage="energy", net_params=ENERGY_NET, shape=[45], iterations=10)
+    full = {"x": torch.randn(2, 45), "c": torch.randn(2, 3),
+            "incident_energy": torch.randn(2, 1), "incident_theta": torch.randn(2, 1)}
+    x, c = module._unpack(full)
+    assert x.shape == (2, 45) and c.shape == (2, 3)
+    # backward compatible with the minimal batch
+    x, c = module._unpack({"x": torch.randn(2, 45), "c": torch.randn(2, 3)})
+    assert x.shape == (2, 45) and c.shape == (2, 3)
+
+
 class _BatchDS(Dataset):
     def __init__(self, x, c):
         self.x, self.c = x, c
