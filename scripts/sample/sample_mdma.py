@@ -56,6 +56,8 @@ def main():
     p.add_argument("--n-generate", type=int, default=None,
                    help="Number of events to generate (default: every row of the validation file).")
     p.add_argument("--batch-size", type=int, default=1000)
+    p.add_argument("--num-workers", type=int, default=1,
+                   help="DataLoader worker processes for prefetching validation batches.")
     p.add_argument("--out", required=True, help="Output HDF5 path.")
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--device", default="cuda")
@@ -79,6 +81,7 @@ def main():
         "out": str(out_path),
         "device": args.device,
         "batch_size": args.batch_size,
+        "num_workers": args.num_workers,
         "seed": args.seed,
         "n_requested": args.n_generate,
     }
@@ -97,7 +100,8 @@ def main():
 
         data_kwargs = dict(cfg["data"].get("init_args") or {})
         # Only the test split is needed; never build the memmap cache for it.
-        data_kwargs.update(cache_mode="none", num_workers=0,
+        # Worker prefetching overlaps CPU validation-batch loading with GPU sampling.
+        data_kwargs.update(cache_mode="none", num_workers=args.num_workers,
                            predict_batch_size=args.batch_size)
         if args.val_file is not None:
             data_kwargs["val_data_path"] = args.val_file
