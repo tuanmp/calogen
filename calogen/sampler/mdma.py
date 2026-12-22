@@ -54,10 +54,19 @@ class MDMASampler:
         )
 
     @torch.inference_mode()
-    def sample(self, energy, theta, phi, rng=None) -> dict[str, torch.Tensor]:
-        e = torch.as_tensor(energy, dtype=torch.float32).reshape(-1).cpu()
-        th = torch.as_tensor(theta, dtype=torch.float32).reshape(-1).cpu()
-        ph = torch.as_tensor(phi, dtype=torch.float32).reshape(-1).cpu()
+    def sample(self, e: torch.Tensor | np.ndarray, th: torch.Tensor | np.ndarray, ph: torch.Tensor | np.ndarray, rng=None) -> dict[str, torch.Tensor]:
+
+        if not isinstance(e, torch.Tensor):
+            e = torch.as_tensor(e, dtype=torch.float32)
+        if not isinstance(th, torch.Tensor):
+            th = torch.as_tensor(th, dtype=torch.float32)
+        if not isinstance(ph, torch.Tensor):
+            ph = torch.as_tensor(ph, dtype=torch.float32)
+
+        e = e.reshape(-1).cpu()
+        th = th.reshape(-1).cpu()
+        ph = ph.reshape(-1).cpu()
+
         if not (e.numel() == th.numel() == ph.numel()) or e.numel() == 0:
             raise ValueError(
                 "energy, theta and phi must have the same length and be non-empty"
