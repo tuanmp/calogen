@@ -44,10 +44,17 @@ class _StubGenerator:
     def eval(self):
         return self
 
-    def conditional_generate(self, c, measure_gen_time=False):
-        self.last_conditions = c
+    def conditional_generate(self, incident_energies, conditions=None, measure_gen_time=False):
+        if conditions is None:
+            self.last_conditions = incident_energies
+        else:
+            self.last_conditions = torch.cat([incident_energies, conditions], dim=1)
         # (B, 1, D) matches CaloINNLightningModule.conditional_generate
-        return torch.zeros((c.shape[0], 1, _DIM), dtype=c.dtype, device=c.device)
+        return torch.zeros(
+            (self.last_conditions.shape[0], 1, _DIM),
+            dtype=self.last_conditions.dtype,
+            device=self.last_conditions.device,
+        )
 
     def post_process_decoded(self, x, c):
         zeros = torch.zeros((x.shape[0], 9 * 16), dtype=x.dtype, device=x.device)
@@ -107,16 +114,18 @@ def test_hlf_shower_nce_returns_scored_samples():
 def test_physical_shower_nce_returns_physical_mev_samples():
     boundaries = np.arange(0, _CELLS + 1, 9 * 16)
     clf = _instance(LemursPhysicalShowerNCE, boundaries)
+    clf.noise_amplifier = 1
     clf.convert_func = lambda X, c: X
 
     x_truth_mev = torch.full((2, _CELLS), 10.0)
-    c_mev = torch.tensor([[50_000.0], [20_000.0]])
+    e_mev = torch.tensor([[50_000.0], [20_000.0]])
+    batch = {"x": x_truth_mev, "e": e_mev, "c": torch.zeros((2, 0))}
 
-    _, y, _, extra = clf.get_input_from_batch((x_truth_mev, c_mev), return_samples=True)
+    _, y, _, extra = clf.get_input_from_batch(batch, return_samples=True)
     assert extra["space"] == "physical_mev"
     assert extra["samples"].shape == (4, _CELLS)
     assert torch.equal(extra["samples"][:2], x_truth_mev)  # truth rows untouched
-    assert torch.equal(extra["c"], c_mev.repeat(2, 1))     # conditions stay in MeV
+    assert torch.equal(extra["c"], e_mev.repeat(2, 1))     # conditions stay in MeV
     assert torch.equal(y[:2], torch.ones(2, 1))
 
 

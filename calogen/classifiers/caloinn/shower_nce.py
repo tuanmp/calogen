@@ -183,6 +183,7 @@ class LemursPhysicalShowerNCE(NoiseContrastiveDensityRatioEstimator, GeneratorMi
         step_size: int = 10,
         gamma: float = 0.95,
         amsgrad: bool = True,
+        noise_amplifier: int = 1,
         kw_overrides: Optional[dict] = {}
     ):
         if generator_ckpt_path is None:
@@ -206,6 +207,7 @@ class LemursPhysicalShowerNCE(NoiseContrastiveDensityRatioEstimator, GeneratorMi
             step_size=step_size,
             gamma=gamma,
             amsgrad=amsgrad,
+            noise_amplifier=noise_amplifier
         )
         self.generator = generator
         self.generator.eval()  # Ensure generator is in eval mode during classifier training
@@ -226,27 +228,40 @@ class LemursPhysicalShowerNCE(NoiseContrastiveDensityRatioEstimator, GeneratorMi
         # Assume unprocessed showers and conditions
         # both showers and system in MeV
 
-        x_truth, c = batch
-        c_gev = c.reshape(-1, 1) / 1e3
+        # x_truth, c = batch
+        x_truth = batch["x"]
+        c = batch["c"]
+        e_mev = batch["e"]
+        amp = self.noise_amplifier
 
-        x_gen = self.generate(c_gev)
+        e_gev = e_mev.reshape(-1, 1).repeat(amp, 1) / 1e3
+        c_gen = c.repeat(amp, 1)
+
+        x_gen = self.generate(e_gev, c_gen)
         # convert caloinn shower representation to physical showers in mev, similar to x_truth
-        data = self.generator.post_process_decoded(x_gen, c_gev)
+        data = self.generator.post_process_decoded(x_gen, e_gev)
         num_layers = len(self.generator.layer_boundaries) - 1
         x_gen = torch.cat([data[f"layer_{i}"] for i in range(num_layers)], dim=1) # this is in GeV
         x_gen = x_gen * 1000.0  # Convert generated showers back to MeV 
 
         y_truth = torch.ones(x_truth.shape[0], 1, device=x_truth.device)
         y_gen = torch.zeros(x_gen.shape[0], 1, device=x_gen.device)
+        y = torch.cat([y_truth, y_gen], dim=0)
 
         X = torch.cat([x_truth, x_gen], dim=0)
-        y = torch.cat([y_truth, y_gen], dim=0)
-        c = c.repeat(2, 1)
+        E = torch.cat([e_mev, e_mev.repeat(amp, 1)], dim=0)
+        X_feat = self.convert_func(X, E)
 
-        X_input = self.convert_func(X, c)
+        c_rep = c.repeat(amp+1, 1)
+        X_input = torch.concat([X_feat, c_rep], dim=1)
 
         if return_samples:
-            return X_input, y, None, {"samples": X, "c": c, "space": "physical_mev"}
+            return X_input, y, None, {
+                "samples": X,
+                "c": E,
+                "conditions": c_rep,
+                "space": "physical_mev",
+            }
         return X_input, y, None
 
     def estimate_density_ratio(self, x, c):
@@ -260,16 +275,22 @@ class LemursPhysicalShowerNCE(NoiseContrastiveDensityRatioEstimator, GeneratorMi
             Conditioning variables corresponding to each sample x.
         """
 
+        if c.dim() == 1:
+            c = c.reshape(-1, 1)
+        e_gev = c[:, :1]
+        conds = c[:, 1:]
+
         # convert caloinn shower representation to physical showers in mev, similar to x_truth
-        data = self.generator.post_process_decoded(x, c)
+        data = self.generator.post_process_decoded(x, e_gev)
         num_layers = len(self.generator.layer_boundaries) - 1
         x_gen = torch.cat([data[f"layer_{i}"] for i in range(num_layers)], dim=1) # this is in GeV
         x_gen = x_gen * 1000.0  # Convert generated showers back to MeV 
 
-        X_input = self.convert_func(x_gen, c * 1000) 
+        X_feat = self.convert_func(x_gen, e_gev * 1000)
+        X_input = torch.concat([X_feat, conds], dim=1)
 
         logits = self.forward(X_input).squeeze(-1)  # shape (N,)
-        return torch.exp(logits)  # r(x,c) = p(x|c)/q(x|c) = exp(logit)
+        return float(self.noise_amplifier) * torch.exp(logits)  # r(x,c) = p(x|c)/q(x|c) = M * exp(logit)
     
 
 # class CaloINNLatentNCE(NoiseContrastiveDensityRatioEstimator):

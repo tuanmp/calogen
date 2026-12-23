@@ -293,12 +293,25 @@ class GeneratorMixin:
         return generator
 
     @torch.inference_mode()
-    def generate(self, c: torch.Tensor):
-        """
-        c : condition in GeV
+    def generate(self, e_gev: torch.Tensor, c: torch.Tensor | None = None):
+        """Generate showers from the generator.
+
+        Parameters
+        ----------
+        e_gev : torch.Tensor  shape (N, 1)
+            Incident energies in GeV.
+        c : torch.Tensor, optional  shape (N, C)
+            Additional multi-dimensional conditions. When omitted, ``e_gev`` is
+            treated as the full condition tensor (legacy callers).
         """
         self.generator.eval()
-        return self.generator.conditional_generate(c, measure_gen_time=False).squeeze(1)
+        if c is None:
+            return self.generator.conditional_generate(
+                e_gev, measure_gen_time=False
+            ).squeeze(1)
+        return self.generator.conditional_generate(
+            e_gev, c, measure_gen_time=False
+        ).squeeze(1)
 
 
 class NoiseContrastiveDensityRatioEstimator(Classifier):

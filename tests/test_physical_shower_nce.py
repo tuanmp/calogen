@@ -49,12 +49,17 @@ class _StubGenerator(torch.nn.Module):
         self.q = torch.tensor(5e-6)
         self.hparams = {"num_noise_doses": 1}
         self._samples = None
+        self.last_conditions = None
 
-    def conditional_generate(self, c, measure_gen_time=False):
-        if self._samples is None or self._samples.shape[0] != c.shape[0]:
+    def conditional_generate(self, incident_energies, conditions=None, measure_gen_time=False):
+        if conditions is None:
+            self.last_conditions = incident_energies
+        else:
+            self.last_conditions = torch.cat([incident_energies, conditions], dim=1)
+        if self._samples is None or self._samples.shape[0] != self.last_conditions.shape[0]:
             generator = torch.Generator().manual_seed(0)
             self._samples = torch.rand(
-                c.shape[0], 1, _CELLS + _N_LAYERS, generator=generator
+                self.last_conditions.shape[0], 1, _CELLS + _N_LAYERS, generator=generator
             ) * 100.0
         return self._samples
 
@@ -102,36 +107,90 @@ def _write_lemurs_h5(path: str, n: int, seed: int) -> np.ndarray:
 
 def test_generate_wrapper_calls_conditional_generate(stub_module):
     module = _make_module()
-    x_gen = module.generate(torch.tensor([[10.0], [20.0]]))
+    e_gev = torch.tensor([[10.0], [20.0]])
+    conds = torch.tensor([[0.5, 0.1], [0.6, 0.2]])
+    x_gen = module.generate(e_gev, conds)
     assert x_gen.shape == (2, _CELLS + _N_LAYERS)
     assert torch.isfinite(x_gen).all()
+    torch.testing.assert_close(
+        stub_module.last_conditions, torch.cat([e_gev, conds], dim=1)
+    )
+
+    # Legacy one-argument call: tensor treated as the full condition vector.
+    x_legacy = module.generate(e_gev)
+    assert x_legacy.shape == (2, _CELLS + _N_LAYERS)
+    torch.testing.assert_close(stub_module.last_conditions, e_gev)
 
 
 def test_get_input_from_batch_matches_converter(stub_module):
     module = _make_module()
     x_truth = torch.rand(3, _CELLS) * 100.0
-    c_mev = torch.tensor([[10_000.0], [20_000.0], [40_000.0]])
+    e_mev = torch.tensor([[10_000.0], [20_000.0], [40_000.0]])
+    conds = torch.tensor([[0.1, 0.5], [0.2, 0.6], [0.3, 0.7]])
+    batch = {"x": x_truth, "e": e_mev, "c": conds}
 
-    X_input, y, aux = module.get_input_from_batch((x_truth, c_mev))
+    X_input, y, aux = module.get_input_from_batch(batch)
 
-    assert X_input.shape == (6, _DIM)
+    assert X_input.shape == (6, _DIM + conds.shape[1])
     np.testing.assert_array_equal(
         y.reshape(-1).numpy(), [1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
     )
 
     expected_truth = showers_to_classifier_input_torch(
-        x_truth, c_mev, xml_path=_XML, particle="photon",
+        x_truth, e_mev, xml_path=_XML, particle="photon",
         log_transform=True, voxel_energy_cutoff=1.0,
     )
+    expected_truth = torch.cat([expected_truth, conds], dim=1)
     torch.testing.assert_close(X_input[:3], expected_truth)
 
-    internal = stub_module.conditional_generate(c_mev / 1e3).squeeze(1)
+    internal = stub_module.conditional_generate(
+        e_mev / 1e3, conds
+    ).squeeze(1)
     gen_cells = internal[:, :_CELLS]
     expected_gen = showers_to_classifier_input_torch(
-        gen_cells, c_mev, xml_path=_XML, particle="photon",
+        gen_cells, e_mev, xml_path=_XML, particle="photon",
         log_transform=True, voxel_energy_cutoff=1.0,
     )
+    expected_gen = torch.cat([expected_gen, conds], dim=1)
     torch.testing.assert_close(X_input[3:], expected_gen)
+
+
+def test_get_input_from_batch_noise_amplifier_shapes(stub_module):
+    module = _make_module(noise_amplifier=2)
+    n = 3
+    x_truth = torch.rand(n, _CELLS) * 100.0
+    e_mev = torch.tensor([[10_000.0], [20_000.0], [40_000.0]])
+    conds = torch.tensor([[0.1, 0.5], [0.2, 0.6], [0.3, 0.7]])
+    batch = {"x": x_truth, "e": e_mev, "c": conds}
+
+    X_input, y, aux = module.get_input_from_batch(batch)
+
+    assert X_input.shape[0] == n * (1 + 2)
+    assert y.shape == (n * (1 + 2), 1)
+    assert torch.equal(y[:n], torch.ones(n, 1))
+    assert torch.equal(y[n:], torch.zeros(n * 2, 1))
+
+    expected_conditions = torch.cat(
+        [e_mev.repeat(2, 1) / 1e3, conds.repeat(2, 1)], dim=1
+    )
+    torch.testing.assert_close(stub_module.last_conditions, expected_conditions)
+
+
+def test_get_input_from_batch_return_samples_keeps_physical_mev(stub_module):
+    module = _make_module()
+    x_truth = torch.rand(2, _CELLS) * 100.0
+    e_mev = torch.tensor([[50_000.0], [20_000.0]])
+    conds = torch.tensor([[0.1, 0.5], [0.2, 0.6]])
+    batch = {"x": x_truth, "e": e_mev, "c": conds}
+
+    _, y, _, extra = module.get_input_from_batch(batch, return_samples=True)
+
+    assert extra["space"] == "physical_mev"
+    assert extra["samples"].shape == (4, _CELLS)
+    assert torch.equal(extra["samples"][:2], x_truth)
+    torch.testing.assert_close(extra["c"], e_mev.repeat(2, 1))
+    torch.testing.assert_close(extra["conditions"], conds.repeat(2, 1))
+    assert y.shape == (4, 1)
 
 
 def test_estimate_density_ratio_is_deterministic(stub_module):
@@ -142,6 +201,26 @@ def test_estimate_density_ratio_is_deterministic(stub_module):
     ratio = module.estimate_density_ratio(internal, c_gev)
     assert ratio.shape == (2,)
     assert torch.isfinite(ratio).all()
+
+
+def test_estimate_density_ratio_uses_multidim_conditions(stub_module):
+    module = _make_module(noise_amplifier=3)
+    c_full = torch.tensor([[10.0, 0.1, 0.5], [20.0, 0.2, 0.6]])
+    e_gev = c_full[:, :1]
+    conds = c_full[:, 1:]
+    internal = stub_module.conditional_generate(e_gev, conds).squeeze(1)
+
+    actual = module.estimate_density_ratio(internal, c_full)
+
+    gen_cells = internal[:, :_CELLS]
+    expected = showers_to_classifier_input_torch(
+        gen_cells, e_gev * 1e3, xml_path=_XML, particle="photon",
+        log_transform=True, voxel_energy_cutoff=1.0,
+    )
+    expected = torch.cat([expected, conds], dim=1)
+    expected = 3.0 * torch.exp(module.forward(expected).squeeze(-1))
+
+    torch.testing.assert_close(actual, expected)
 
 
 @pytest.mark.xfail(

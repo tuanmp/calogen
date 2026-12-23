@@ -584,6 +584,10 @@ class CaloINNLightningModule(BaseGenerativeModule):
         conditions: Optional[torch.Tensor] = None,
         measure_gen_time=False,
     ):
+        """
+        incident_energies: Tensor of shape (N, 1) containing the incident energies in GeV for each sample.
+        conditions: Optional Tensor of shape (N, C) containing additional conditions for each sample.
+        """
         self.model.eval()
         device = self.device
 
