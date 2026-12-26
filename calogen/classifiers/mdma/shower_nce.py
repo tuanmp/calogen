@@ -114,7 +114,8 @@ class MDMALemursPhysicalShowerNCE(NoiseContrastiveDensityRatioEstimator):
         #     c[:, 1].repeat(amp),
         # )['showers'].to(x_truth.device)
 
-        x_gen = x_gen.permute(0, 3, 1, 2).reshape(e_mev.shape[0] * amp, -1)
+        # need to reshape to (N, C, H, W) for the convert_func
+        x_gen = x_gen.permute(0, 3, 1, 2).reshape(x_gen.shape[0], -1)
         X = torch.cat([x_truth, x_gen], dim=0)
         X = self.convert_func(X, e_mev.repeat(amp+1, 1))
         

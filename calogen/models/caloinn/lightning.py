@@ -40,16 +40,34 @@ class _SkipLastTwoScheduler:
 
     This prevents OneCycleLR from reaching its terminal annealing, freezing
     the LR at the penultimate value for the final 2 optimizer updates.
+
+    When ``min_lr`` is given, the learning rate of every optimizer param group
+    is clamped to at least ``min_lr`` after each scheduler step (and once at
+    construction), so the schedule can never drive the LR below the floor.
     """
-    def __init__(self, scheduler):
+    def __init__(self, scheduler, min_lr=None):
         self._scheduler = scheduler
         self._total = getattr(scheduler, "total_steps", 0)
         self._step_count = 0
+        self._min_lr = min_lr
+        self._clamp_lr()
+
+    def _clamp_lr(self):
+        if self._min_lr is None:
+            return
+        optimizer = self._scheduler.optimizer
+        for group in optimizer.param_groups:
+            group["lr"] = max(group["lr"], self._min_lr)
+        if hasattr(self._scheduler, "_last_lr"):
+            self._scheduler._last_lr = [
+                group["lr"] for group in optimizer.param_groups
+            ]
 
     def step(self):
         if self._step_count < self._total - 2:
             self._scheduler.step()
         self._step_count += 1
+        self._clamp_lr()
 
     def state_dict(self):
         return self._scheduler.state_dict()
@@ -357,8 +375,15 @@ class CaloINNLightningModule(BaseGenerativeModule):
         else:
             raise ValueError(f"Unknown lr_scheduler: {lr_sched_mode}")
 
+        min_lr = sched_cfg.get("min_lr", opt_cfg.get("lr_min_threshold"))
+        if min_lr is not None:
+            min_lr = float(min_lr)
+
         # Phase 3c: wrap scheduler to skip last 2 steps (matching legacy trainer.py:150-153)
-        scheduler_config["scheduler"] = _SkipLastTwoScheduler(scheduler_config["scheduler"])
+        # and enforce an optional minimum LR floor.
+        scheduler_config["scheduler"] = _SkipLastTwoScheduler(
+            scheduler_config["scheduler"], min_lr=min_lr
+        )
         return {"optimizer": optimizer, "lr_scheduler": scheduler_config}
 
     def eval_quantiles(self, data):
