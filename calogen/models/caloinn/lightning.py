@@ -375,7 +375,7 @@ class CaloINNLightningModule(BaseGenerativeModule):
         else:
             raise ValueError(f"Unknown lr_scheduler: {lr_sched_mode}")
 
-        min_lr = sched_cfg.get("min_lr", opt_cfg.get("lr_min_threshold"))
+        min_lr = sched_cfg.get("min_lr")
         if min_lr is not None:
             min_lr = float(min_lr)
 
